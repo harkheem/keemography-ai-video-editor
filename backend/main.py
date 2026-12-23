@@ -4,6 +4,7 @@
 
 # (from the project root, with project root in PYTHONPATH)
 
+import asyncio
 import gc
 import ipaddress
 import json
@@ -34,7 +35,7 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from app_utils import (
+from app_utils import (  # noqa: F401
     filter_existing,
     normalize_drive_dropbox,
     normalize_to_paths,
@@ -119,54 +120,127 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ── In-memory job store ───────────────────────────────────────────────────────
-# { job_id: { status, progress, message, result_path, filename, error, events[] } }
+# ── Job store (in memory, persisted to disk) ──────────────────────────────────
+# { job_id: { status, progress, message, result_path, filename, error, events[],
+#             params, plan, pool, ... } }
+# Every status/plan change is written to JOBS_DIR/<id>.json so a restart
+# doesn't lose finished renders or storyboards awaiting review. API keys are
+# held only in memory (_job_secrets) and never written to disk.
 _jobs: Dict[str, Dict[str, Any]] = {}
 _jobs_lock = threading.Lock()
+_job_secrets: Dict[str, str] = {}
+_PERSIST_SKIP = {"events"}
+_JOB_TTL_SEC = {"done": 2 * 3600, "error": 2 * 3600, "planned": 12 * 3600}
+
+
+def _jobs_dir() -> str:
+    d = os.getenv("JOBS_DIR")
+    if not d:
+        from cache import cache_dir
+        d = os.path.join(cache_dir(), "jobs")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _persist(job_id: str) -> None:
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+        if not job:
+            return
+        snapshot = {k: v for k, v in job.items() if k not in _PERSIST_SKIP}
+    try:
+        path = os.path.join(_jobs_dir(), f"{job_id}.json")
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(snapshot, f, default=str)
+        os.replace(tmp, path)
+    except Exception as e:
+        logging.warning("[JOBS] persist failed for %s: %r", job_id, e)
+
+
+def _forget_job_file(job_id: str) -> None:
+    try:
+        os.remove(os.path.join(_jobs_dir(), f"{job_id}.json"))
+    except OSError:
+        pass
+
+
+def _load_persisted_jobs() -> None:
+    """Restore jobs from disk at startup. Jobs that were mid-flight when the
+    server stopped become 'planned' if their storyboard exists (re-renderable)
+    or 'error' otherwise."""
+    try:
+        names = [n for n in os.listdir(_jobs_dir()) if n.endswith(".json")]
+    except OSError:
+        return
+    restored = 0
+    for name in names:
+        try:
+            with open(os.path.join(_jobs_dir(), name), "r", encoding="utf-8") as f:
+                job = json.load(f)
+        except Exception:
+            continue
+        job_id = name[:-5]
+        job["events"] = []
+        if job.get("status") in ("pending", "running", "analyzing", "rendering"):
+            if job.get("plan"):
+                job["status"] = "planned"
+                job["message"] = "Server restarted — review the storyboard and render again."
+            else:
+                job["status"] = "error"
+                job["error"] = "Server restarted while this job was running — please try again."
+                job["ended_at"] = time.time()
+        if job.get("status") == "done" and not (job.get("result_path") and os.path.exists(job["result_path"])):
+            job["status"] = "error"
+            job["error"] = "The rendered file is no longer on disk — please render again."
+        _jobs[job_id] = job
+        restored += 1
+    if restored:
+        logging.info("[JOBS] Restored %d persisted job(s)", restored)
+
+
+_load_persisted_jobs()
 
 
 def _temp_sweeper() -> None:
-    """Background thread: delete orphaned tmp video/audio files older than 2 hours
-    and evict finished jobs from the in-memory store after the same window
-    (previously _jobs grew without bound for the life of the process).
-
-    Runs every 30 minutes. Keeps files that are still referenced by an active job
-    so that Regenerate / Edit & Regenerate can reuse uploaded clips without re-uploading.
-    """
+    """Every 30 min: evict expired jobs (done/error after 2 h, storyboards
+    after 12 h) and delete orphaned temp media older than 2 h that no live
+    job still references."""
     import glob
     while True:
-        time.sleep(30 * 60)  # wait 30 min between sweeps
+        time.sleep(30 * 60)
         try:
-            # Evict finished jobs older than 2 hours; their files lose
-            # protection and are removed by the file sweep below.
-            _job_cutoff = time.time() - 2 * 3600
+            now = time.time()
+            stale = []
             with _jobs_lock:
-                _stale = [
-                    jid for jid, job in _jobs.items()
-                    if job.get("status") in ("done", "error")
-                    and job.get("ended_at", job.get("created_at", 0)) < _job_cutoff
-                ]
-                for jid in _stale:
-                    _jobs.pop(jid, None)
-            if _stale:
-                logging.info("[SWEEP] Evicted %d finished job(s)", len(_stale))
+                for jid, job in _jobs.items():
+                    ttl = _JOB_TTL_SEC.get(job.get("status"))
+                    if ttl and job.get("ended_at", job.get("created_at", 0)) < now - ttl:
+                        stale.append(jid)
+                for jid in stale:
+                    job = _jobs.pop(jid, None) or {}
+                    _job_secrets.pop(jid, None)
+                    for p in (job.get("thumbs") or {}).values():
+                        try:
+                            os.remove(p)
+                        except OSError:
+                            pass
+            for jid in stale:
+                _forget_job_file(jid)
+            if stale:
+                logging.info("[SWEEP] Evicted %d job(s)", len(stale))
 
-            # Collect all paths currently referenced by any job (running or done)
             protected: set = set()
             with _jobs_lock:
                 for job in _jobs.values():
                     for key in ("result_path", "music_path"):
-                        p = job.get(key)
-                        if p:
-                            protected.add(p)
-                    for p in job.get("clip_paths", []):
-                        protected.add(p)
-
-            cutoff = time.time() - 2 * 3600  # 2 hours ago
-            tmp_dir = tempfile.gettempdir()
+                        if job.get(key):
+                            protected.add(job[key])
+                    protected.update(job.get("clip_paths", []))
+            cutoff = now - 2 * 3600
             removed = 0
-            for pattern in ("*.mp4", "*.MP4", "*.mov", "*.MOV", "*.wav", "*.mp3"):
-                for path in glob.glob(os.path.join(tmp_dir, "tmp*" + pattern[1:])):
+            for pattern in ("*.mp4", "*.MP4", "*.mov", "*.MOV", "*.wav", "*.mp3", "*.jpg"):
+                for path in glob.glob(os.path.join(tempfile.gettempdir(), "tmp" + pattern)):
                     if path in protected:
                         continue
                     try:
@@ -433,7 +507,7 @@ async def upload_music(request: Request):
     # duration. The frontend sends its current target with the upload; 45s
     # remains the default for older clients (optional field — API compatible).
     try:
-        from editor import analyze_music_for_trim
+        from music import analyze_music_for_trim
         try:
             _target = float(form.get("target_duration_sec") or 45.0)
         except (TypeError, ValueError):
@@ -470,212 +544,249 @@ async def fetch_url(body: dict):
 
 # =============================================================================
 #  GENERATION JOB
+#
+#  Two phases:
+#    analyse  transcribe → music structure → score/sequence → PLAN
+#    render   [draft → Gemini critique → revise] → final render
+#  With storyboard=true the job pauses between them in status "planned": the
+#  browser shows the plan, the user reorders/locks/swaps/revises it, then
+#  POST /api/render/{id} runs the render phase on their edited plan.
 # =============================================================================
 
-def _run_job(job_id: str, params: dict) -> None:
-    """Background thread: transcribe → score → render."""
+def _set(job_id: str, persist: bool = True, **fields) -> None:
     with _jobs_lock:
-        _jobs[job_id]["status"] = "running"
+        job = _jobs.get(job_id)
+        if job is None:
+            return
+        job.update(fields)
+    if persist:
+        _persist(job_id)
+
+
+def _fail(job_id: str, message: str) -> None:
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+        if job is None:
+            return
+        job["status"] = "error"
+        job["ended_at"] = time.time()
+        job["error"] = message
+        job["events"].append(json.dumps({"progress": -1, "message": f"Error: {message}"}))
+    _persist(job_id)
+
+
+def _use_gemini_transcripts() -> bool:
+    return (os.getenv("TRANSCRIBER", "whisper").strip().lower() == "gemini"
+            and bool(os.getenv("GOOGLE_API_KEY")))
+
+
+def _analyze(job_id: str, params: dict, api_key: Optional[str]) -> None:
+    """Phase 1: produce the edit plan + unused pool, stored on the job."""
+    from music import music_structure
+    from planner import assign_ids, entry_ref
 
     clip_paths: List[str] = params["clip_paths"]
     storyline: str = params["storyline"]
     tone: str = params.get("tone", "Cinematic")
-    target_duration_sec: int = int(params.get("target_duration_sec", 45))
-    transition_duration: float = float(params.get("transition_duration", 0.3))
-    mix_original_audio: bool = bool(params.get("mix_original_audio", False))
-    show_opening_card: bool = bool(params.get("show_opening_card", True))
-    music_path: Optional[str] = params.get("music_path") or None
-    music_start_sec: float = float(params.get("music_start_sec") or 0.0)
-    _raw_end = params.get("music_end_sec")
-    music_end_sec: Optional[float] = float(_raw_end) if _raw_end is not None else None
-    priority_keywords: List[str] = params.get("priority_keywords", [])
-    exclude_keywords: List[str] = params.get("exclude_keywords", [])
-    api_key: Optional[str] = params.get("api_key") or _get_env_key()
+    target = int(params.get("target_duration_sec", 45))
 
-    try:
-        # ── Validate ──────────────────────────────────────────────────────
-        _emit(job_id, 5, "Validating clips…")
-        good, bad = filter_existing(clip_paths)
-        if bad:
-            logging.warning("[JOB %s] Skipping %d invalid path(s): %s", job_id, len(bad), bad[:5])
-        if not good:
-            raise ValueError("No usable clips found after validation.")
+    _emit(job_id, 5, "Validating clips…")
+    good, bad = filter_existing(clip_paths)
+    if bad:
+        logging.warning("[JOB %s] Skipping %d invalid path(s): %s", job_id, len(bad), bad[:5])
+    if not good:
+        raise ValueError("No usable clips found after validation.")
 
-        # ── Transcribe ────────────────────────────────────────────────────
+    gemini_tx = _use_gemini_transcripts()
+    if gemini_tx:
+        _emit(job_id, 12, "Transcripts will come from Gemini's video analysis…")
+        transcriptions = [{"path": p, "text": "", "segments": [], "words": []} for p in good]
+    else:
         _emit(job_id, 12, f"Transcribing {len(good)} clip(s) with Whisper…")
 
         def _on_progress(done: int, total: int):
-            pct = 12 + int((done / max(1, total)) * 33)
-            _emit(job_id, pct, f"Transcribing… ({done}/{total} chunks)")
+            _emit(job_id, 12 + int((done / max(1, total)) * 33), f"Transcribing… ({done}/{total} chunks)")
 
-        transcriptions = transcribe_videos_with_split(
-            good,
-            openai_api_key=api_key,
-            progress_callback=_on_progress,
-        )
+        transcriptions = transcribe_videos_with_split(good, openai_api_key=api_key,
+                                                      progress_callback=_on_progress)
         if not transcriptions:
             raise ValueError("Transcription failed for all clips.")
 
-        # ── Score / visual analysis ───────────────────────────────────────
-        n_clips = len(transcriptions)
-        _emit(job_id, 47, f"Analyzing {n_clips} clip(s) with AI vision…")
+    music_profile = None
+    if params.get("music_path"):
+        music_profile = music_structure(params["music_path"], params.get("music_start_sec") or 0.0,
+                                        params.get("music_end_sec"), target)
+        if music_profile:
+            _emit(job_id, 46, f"Music: {music_profile.get('tempo_bpm') or '?'} BPM, "
+                              f"drops at {music_profile.get('drops_sec') or 'none'}s")
 
-        def _vision_progress(done: int, total: int, clip_name: str) -> None:
-            pct = 47 + int(19 * done / max(1, total))  # 47% → 66%
-            _emit(job_id, pct, f"Analyzing clip {done}/{total}: {clip_name}")
+    n_clips = len(transcriptions)
+    _emit(job_id, 47, f"Analyzing {n_clips} clip(s) with AI vision…")
 
-        _score_kwargs = dict(
-            priority_keywords=priority_keywords,
-            exclude_keywords=exclude_keywords,
-            tone=tone,
-            target_duration_sec=target_duration_sec,
-            openai_api_key=api_key,
-        )
+    def _vision_progress(done: int, total: int, clip_name: str) -> None:
+        _emit(job_id, 47 + int(19 * done / max(1, total)), f"Analyzing clip {done}/{total}: {clip_name}")
 
-        # ── A/B comparison mode ───────────────────────────────────────────
-        # VISION_AB_COMPARE=1 runs the SAME job through both analysis paths
-        # (Gemini video-native and GPT-4o frames) and writes a side-by-side
-        # markdown report of selections, trim windows, and timestamps.
-        # The Gemini result drives the actual render.
-        _ab_compare = os.getenv("VISION_AB_COMPARE", "").lower() in ("1", "true", "yes")
-        if _ab_compare and not os.getenv("GOOGLE_API_KEY"):
-            logging.warning("[AB] VISION_AB_COMPARE set but GOOGLE_API_KEY missing — "
-                            "running the GPT-4o path only")
-            _ab_compare = False
+    score_kwargs = dict(
+        priority_keywords=params.get("priority_keywords", []),
+        exclude_keywords=params.get("exclude_keywords", []),
+        tone=tone, target_duration_sec=target, openai_api_key=api_key,
+        music_profile=music_profile, transcribe_with_gemini=gemini_tx,
+    )
+    analysis: dict = {}
+    ab = os.getenv("VISION_AB_COMPARE", "").lower() in ("1", "true", "yes")
+    if ab and not os.getenv("GOOGLE_API_KEY"):
+        logging.warning("[AB] VISION_AB_COMPARE set but GOOGLE_API_KEY missing — GPT-4o path only")
+        ab = False
+    if ab:
+        _emit(job_id, 47, "A/B: analyzing with Gemini video-native…")
+        scored = score_clips_with_story(transcriptions, storyline, progress_callback=_vision_progress,
+                                        vision_mode="gemini", analysis_out=analysis, **score_kwargs)
+        _emit(job_id, 60, "A/B: analyzing with GPT-4o frames…")
+        scored_alt = score_clips_with_story(transcriptions, storyline, vision_mode="gpt4o", **score_kwargs)
+        try:
+            report_md = _build_ab_report(scored, scored_alt)
+            with tempfile.NamedTemporaryFile(delete=False, suffix="_ab_vision.md", mode="w") as rf:
+                rf.write(report_md)
+            logging.info("[AB] Vision A/B report:\n%s", report_md)
+            _emit(job_id, 66, f"A/B report saved: {rf.name}")
+            _set(job_id, ab_report_path=rf.name)
+        except Exception as exc:
+            logging.warning("[AB] Report generation failed: %r", exc)
+    else:
+        scored = score_clips_with_story(transcriptions, storyline, progress_callback=_vision_progress,
+                                        vision_mode="auto", analysis_out=analysis, **score_kwargs)
+    gc.collect()
 
-        if _ab_compare:
-            def _ab_progress(done: int, total: int, clip_name: str) -> None:
-                pct = 47 + int(10 * done / max(1, total))  # 47% → 57%
-                _emit(job_id, pct, f"A/B (Gemini) clip {done}/{total}: {clip_name}")
+    plan = [e for e in (scored or []) if isinstance(e, dict) and e.get("path") and os.path.exists(e["path"])]
+    if not plan:
+        raise ValueError("Scoring produced no valid clip paths.")
+    for i, e in enumerate(plan):
+        e.setdefault("clip_index", i)
+    pool = analysis.get("pool") or [dict(e) for e in plan]
+    assign_ids(plan)
+    _set(job_id, plan=plan, pool=pool, ai_plan_refs=[entry_ref(e) for e in plan],
+         title=analysis.get("title"), beats=analysis.get("beats"), music_profile=music_profile)
 
-            _emit(job_id, 47, "A/B: analyzing with Gemini video-native…")
-            scored = score_clips_with_story(
-                transcriptions, storyline,
-                progress_callback=_ab_progress, vision_mode="gemini", **_score_kwargs,
-            )
-            _emit(job_id, 58, "A/B: analyzing with GPT-4o frames…")
-            scored_alt = score_clips_with_story(
-                transcriptions, storyline, vision_mode="gpt4o", **_score_kwargs,
-            )
-            try:
-                _report_md = _build_ab_report(scored, scored_alt)
-                with tempfile.NamedTemporaryFile(
-                    delete=False, suffix="_ab_vision.md", mode="w"
-                ) as _rf:
-                    _rf.write(_report_md)
-                    _report_path = _rf.name
-                logging.info("[AB] Vision A/B report:\n%s", _report_md)
-                _emit(job_id, 66, f"A/B report saved: {_report_path}")
-                with _jobs_lock:
-                    if job_id in _jobs:
-                        _jobs[job_id]["ab_report_path"] = _report_path
-            except Exception as _ab_exc:
-                logging.warning("[AB] Report generation failed: %s", repr(_ab_exc))
-        else:
-            scored = score_clips_with_story(
-                transcriptions, storyline,
-                progress_callback=_vision_progress, vision_mode="auto", **_score_kwargs,
-            )
-        gc.collect()
 
-        clip_metadata: dict = {}
-        relevant_paths: List[str] = []
-        if scored and isinstance(scored[0], dict):
-            for item in scored:
-                p = item.get("path", "")
-                if p:
-                    relevant_paths.append(p)
-                    clip_metadata[p] = {
-                        "narrative_role":  item.get("narrative_role", "development"),
-                        "shot_type":       item.get("shot_type", "unknown"),
-                        "emotion":         item.get("emotion", "neutral"),
-                        "visual_score":    item.get("visual_score", 0.5),
-                        "description":     item.get("description", ""),
-                        "best_moment_sec": item.get("best_moment_sec"),
-                        "emotional_peak_sec": item.get("emotional_peak_sec"),
-                        "trim_start_sec":  item.get("trim_start_sec"),
-                        "trim_end_sec":    item.get("trim_end_sec"),
-                        "segments":        item.get("segments") or [],
-                        "arc_weight":      item.get("arc_weight"),
-                        "arc_transition":  item.get("arc_transition"),
-                    }
+def _render(job_id: str) -> None:
+    """Phase 2: optional AI review loop, then the final render."""
+    from planner import (critique_draft, critique_to_instruction, needs_revision,
+                         revise_plan)
 
-        if not relevant_paths:
-            relevant_paths = [t["path"] for t in transcriptions if t.get("path") and os.path.exists(t["path"])]
+    with _jobs_lock:
+        job = _jobs[job_id]
+        params = dict(job["params"])
+        plan = json.loads(json.dumps(job["plan"], default=str))
+        pool = job.get("pool") or []
+        title = job.get("title")
+    api_key = _job_secrets.get(job_id) or _get_env_key()
+    google_key = os.getenv("GOOGLE_API_KEY")
+    render_kwargs = dict(
+        transition_duration=float(params.get("transition_duration", 0.3)),
+        tone=params.get("tone", "Cinematic"),
+        target_duration_sec=int(params.get("target_duration_sec", 45)),
+        mix_original_audio=bool(params.get("mix_original_audio", False)),
+        show_opening_card=bool(params.get("show_opening_card", True)),
+        custom_music_path=params.get("music_path") or None,
+        music_start_sec=float(params.get("music_start_sec") or 0.0),
+        music_end_sec=(float(params["music_end_sec"]) if params.get("music_end_sec") is not None else None),
+        title_text=title,
+        aspect=params.get("aspect") or "auto",
+    )
 
-        relevant_paths, _ = filter_existing(relevant_paths)
-        if not relevant_paths:
-            raise ValueError("Scoring produced no valid clip paths.")
+    review = None
+    if params.get("review_pass") and google_key:
+        _emit(job_id, 68, "AI review: rendering a quick draft…")
+        draft_report: dict = {}
+        draft_path = None
+        try:
+            draft_path = generate_video([e["path"] for e in plan], params["storyline"],
+                                        plan_entries=plan, draft=True, report_out=draft_report,
+                                        **render_kwargs)
+            _emit(job_id, 76, "AI review: Gemini is watching the draft…")
+            critique = critique_draft(draft_path, draft_report.get("timeline") or [],
+                                      params["storyline"], params.get("tone"), google_key)
+            review = {"critique": critique, "revised": False, "notes": None}
+            if needs_revision(critique):
+                _emit(job_id, 82, f"AI review: {len(critique['issues'])} issue(s) found "
+                                  f"(score {critique.get('score')}) — revising the cut…")
+                new_plan, notes = revise_plan(
+                    plan, pool, critique_to_instruction(critique, draft_report.get("timeline") or []),
+                    params["storyline"], params.get("tone"), int(params.get("target_duration_sec", 45)),
+                    api_key)
+                if new_plan is not plan:
+                    plan = new_plan
+                    review.update(revised=True, notes=notes)
+                    _set(job_id, plan=plan)
+            elif critique:
+                _emit(job_id, 82, f"AI review: draft scored {critique.get('score')} — no changes needed")
+        except Exception as exc:
+            logging.warning("[REVIEW] review loop failed, rendering the plan as-is: %r", exc)
+        finally:
+            if draft_path and os.path.exists(draft_path):
+                try:
+                    os.remove(draft_path)
+                except OSError:
+                    pass
+    elif params.get("review_pass"):
+        _emit(job_id, 68, "AI review skipped — needs GOOGLE_API_KEY")
 
-        # ── Render ────────────────────────────────────────────────────────
-        _emit(job_id, 68, "Rendering video with MoviePy…")
-        final_path = generate_video(
-            relevant_paths,
-            storyline,
-            transition_duration=transition_duration,
-            tone=tone,
-            target_duration_sec=target_duration_sec,
-            mix_original_audio=mix_original_audio,
-            show_opening_card=show_opening_card,
-            custom_music_path=music_path,
-            music_start_sec=music_start_sec,
-            music_end_sec=music_end_sec,
-            clip_metadata=clip_metadata,
-        )
-        gc.collect()
+    _emit(job_id, 85 if review else 70, "Rendering final video…")
+    report: dict = {}
+    final_path = generate_video([e["path"] for e in plan], params["storyline"],
+                                plan_entries=plan, report_out=report, **render_kwargs)
+    gc.collect()
+    _emit(job_id, 100, "Done!")
+    _set(job_id,
+         status="done", ended_at=time.time(), result_path=final_path,
+         filename=f"keemography_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mp4",
+         review=review, timeline=report.get("timeline"), rendered_plan=plan,
+         clip_analysis=[{
+             "name": os.path.basename(e.get("path", "")),
+             "narrative_role": e.get("narrative_role", "development"),
+             "shot_type": e.get("shot_type", "unknown"),
+             "emotion": e.get("emotion", "neutral"),
+             "visual_score": e.get("visual_score", 0.5),
+             "description": e.get("description", ""),
+             "arc_slot": e.get("arc_slot"),
+         } for e in plan])
 
-        # ── Done ──────────────────────────────────────────────────────────
-        _emit(job_id, 100, "Done!")
-        filename = f"keemography_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mp4"
+
+def _job_thread(job_id: str, phase: str) -> None:
+    """Background thread wrapper: runs analyse and/or render with error capture."""
+    try:
         with _jobs_lock:
-            _jobs[job_id]["status"] = "done"
-            _jobs[job_id]["ended_at"] = time.time()
-            _jobs[job_id]["result_path"] = final_path
-            _jobs[job_id]["filename"] = filename
-            # Emit visual metadata for the frontend analysis panel
-            _jobs[job_id]["clip_analysis"] = [
-                {
-                    "name": os.path.basename(p),
-                    **clip_metadata.get(p, {}),
-                }
-                for p in relevant_paths
-            ]
-
-    except BrokenPipeError:
-        # Railway's log aggregator closed stdout mid-job.
-        # Check if the render file was actually created before the pipe broke.
-        if 'final_path' in locals() and final_path and os.path.exists(final_path):
-            filename = f"keemography_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mp4"
-            with _jobs_lock:
-                _jobs[job_id]["status"] = "done"
-                _jobs[job_id]["ended_at"] = time.time()
-                _jobs[job_id]["result_path"] = final_path
-                _jobs[job_id]["filename"] = filename
-                _jobs[job_id]["events"].append(json.dumps({"done": True, "status": "done"}))
+            params = dict(_jobs[job_id]["params"])
+        if phase == "analyze":
+            _set(job_id, status="running")
+            _analyze(job_id, params, _job_secrets.get(job_id) or _get_env_key())
+            if params.get("storyboard"):
+                _emit(job_id, 67, "Storyboard ready — review it before rendering")
+                _set(job_id, status="planned", ended_at=time.time())
+                return
         else:
-            with _jobs_lock:
-                _jobs[job_id]["status"] = "error"
-                _jobs[job_id]["ended_at"] = time.time()
-                _jobs[job_id]["error"] = "Rendering failed — please try again"
-                _jobs[job_id]["events"].append(
-                    json.dumps({"progress": -1, "message": "Error: rendering failed, please try again"})
-                )
-
+            _set(job_id, status="running")
+        _render(job_id)
+    except BrokenPipeError:
+        with _jobs_lock:
+            rp = (_jobs.get(job_id) or {}).get("result_path")
+        if rp and os.path.exists(rp):
+            _set(job_id, status="done", ended_at=time.time())
+        else:
+            _fail(job_id, "Rendering failed — please try again")
     except Exception as e:
         import traceback
-        tb = traceback.format_exc()
-        logging.error("[JOB %s] ERROR:\n%s", job_id, tb)
-        with _jobs_lock:
-            _jobs[job_id]["status"] = "error"
-            _jobs[job_id]["ended_at"] = time.time()
-            _jobs[job_id]["error"] = str(e)
-            _jobs[job_id]["events"].append(
-                json.dumps({"progress": -1, "message": f"Error: {e}"})
-            )
+        logging.error("[JOB %s] ERROR:\n%s", job_id, traceback.format_exc())
+        _fail(job_id, str(e))
 
-    # Note: input files are NOT deleted here so that Regenerate / Edit & Regenerate
-    # can reuse the same paths without re-uploading.  A background sweeper (started
-    # at app startup) removes orphaned temp files older than 2 hours.
+
+def _run_job(job_id: str, params: dict) -> None:
+    """Back-compat entry point: analyse then render (or pause for storyboard)."""
+    with _jobs_lock:
+        _jobs[job_id]["params"] = params
+    if params.get("api_key"):
+        _job_secrets[job_id] = params["api_key"]
+    _job_thread(job_id, "analyze")
 
 
 @app.post("/api/generate")
@@ -694,13 +805,15 @@ async def start_generate(
     exclude_keywords: str = Form(""),
     api_key: Optional[str] = Form(None),
     session_id: Optional[str] = Form(None),
+    storyboard: bool = Form(False),            # pause for review before rendering
+    review_pass: bool = Form(False),           # draft → Gemini critique → revise → render
+    aspect: str = Form("auto"),                # auto | 16:9 | 9:16 | 1:1 | 4:5
 ):
     """Start a generation job; return job_id immediately."""
     try:
         paths: List[str] = json.loads(clip_paths)
     except json.JSONDecodeError:
         raise HTTPException(400, "clip_paths must be a valid JSON array")
-
     if not paths:
         raise HTTPException(400, "At least one clip path is required")
     if not all(isinstance(p, str) and _is_within_temp_dir(p) for p in paths):
@@ -709,26 +822,10 @@ async def start_generate(
         raise HTTPException(400, "Invalid music path")
     if not storyline.strip():
         raise HTTPException(400, "storyline is required")
+    if aspect not in ("auto", "16:9", "9:16", "1:1", "4:5"):
+        raise HTTPException(400, "aspect must be auto, 16:9, 9:16, 1:1 or 4:5")
 
     job_id = str(uuid.uuid4())
-    with _jobs_lock:
-        _jobs[job_id] = {
-            "status": "pending",
-            "progress": 0,
-            "message": "Queued…",
-            "result_path": None,
-            "filename": None,
-            "error": None,
-            "events": [],
-            "clip_analysis": [],
-            "owner_session": session_id,
-            "created_at": time.time(),
-            # Referenced by _temp_sweeper to protect input files still needed
-            # by this job from the 2-hour orphaned-temp-file cleanup.
-            "clip_paths": paths,
-            "music_path": music_path,
-        }
-
     params = {
         "clip_paths": paths,
         "storyline": storyline,
@@ -742,117 +839,267 @@ async def start_generate(
         "music_end_sec": music_end_sec,
         "priority_keywords": [k.strip() for k in priority_keywords.split(",") if k.strip()],
         "exclude_keywords": [k.strip() for k in exclude_keywords.split(",") if k.strip()],
-        "api_key": api_key,
+        "storyboard": storyboard,
+        "review_pass": review_pass,
+        "aspect": aspect,
+    }
+    with _jobs_lock:
+        _jobs[job_id] = {
+            "status": "pending",
+            "progress": 0,
+            "message": "Queued…",
+            "result_path": None,
+            "filename": None,
+            "error": None,
+            "events": [],
+            "clip_analysis": [],
+            "owner_session": session_id,
+            "created_at": time.time(),
+            "clip_paths": paths,      # protects inputs from the temp sweeper
+            "music_path": music_path,
+            "params": params,
+            "thumbs": {},
+        }
+    if api_key:
+        _job_secrets[job_id] = api_key
+    _persist(job_id)
+    threading.Thread(target=_job_thread, args=(job_id, "analyze"), daemon=True).start()
+    return {"job_id": job_id}
+
+
+def _owned_job(job_id: str, session_id: Optional[str]) -> dict:
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+    if not job or not _check_job_owner(job, session_id):
+        raise HTTPException(404, "Job not found")
+    return job
+
+
+def _plan_payload(job: dict) -> dict:
+    from planner import client_view, unused_pool
+    tone = (job.get("params") or {}).get("tone")
+    plan = job.get("plan") or []
+    pool = job.get("pool") or []
+    return {
+        "status": job.get("status"),
+        "title": job.get("title"),
+        "plan": [client_view(e, tone) for e in plan],
+        "pool": [client_view(p, tone, include_moments=True) for p in unused_pool(plan, pool)],
+        "target_duration_sec": (job.get("params") or {}).get("target_duration_sec"),
+        "music_profile": job.get("music_profile"),
+        "notes": job.get("revision_notes"),
+        "review": job.get("review"),
     }
 
-    t = threading.Thread(target=_run_job, args=(job_id, params), daemon=True)
-    t.start()
-    return {"job_id": job_id}
+
+@app.get("/api/plan/{job_id}")
+async def get_plan(job_id: str, session_id: Optional[str] = None):
+    job = _owned_job(job_id, session_id)
+    if not job.get("plan"):
+        raise HTTPException(409, "No plan yet")
+    return _plan_payload(job)
+
+
+@app.get("/api/thumb/{job_id}/{ref}")
+async def get_thumb(job_id: str, ref: str, session_id: Optional[str] = None):
+    """JPEG still of a plan/pool item at its best moment."""
+    from planner import parse_ref, moment_entry, thumb_time
+    job = _owned_job(job_id, session_id)
+    pr = parse_ref(ref.split("#")[0])
+    pool_by_index = {int(p["clip_index"]): p for p in (job.get("pool") or []) if "clip_index" in p}
+    if not pr or pr[0] not in pool_by_index:
+        raise HTTPException(404, "Unknown clip")
+    cached = (job.get("thumbs") or {}).get(ref)
+    if cached and os.path.exists(cached):
+        return FileResponse(cached, media_type="image/jpeg")
+    entry = moment_entry(pool_by_index[pr[0]], pr[1]) or pool_by_index[pr[0]]
+    for e in job.get("plan") or []:
+        if e.get("id") == ref or e.get("ref") == ref:
+            entry = e
+            break
+    if not _is_within_temp_dir(entry.get("path", "")) or not os.path.exists(entry.get("path", "")):
+        raise HTTPException(404, "Source clip missing")
+    from planner import extract_thumbnail
+    out = tempfile.NamedTemporaryFile(delete=False, suffix="_thumb.jpg").name
+    ok = await asyncio.to_thread(extract_thumbnail, entry["path"], thumb_time(entry), out)
+    if not ok:
+        raise HTTPException(500, "Thumbnail failed")
+    with _jobs_lock:
+        job.setdefault("thumbs", {})[ref] = out
+    return FileResponse(out, media_type="image/jpeg")
+
+
+def _items_from_body(body: dict) -> List[dict]:
+    items = body.get("items")
+    if not isinstance(items, list) or not items:
+        raise HTTPException(400, "items must be a non-empty list of {ref, locked}")
+    if len(items) > 400:
+        raise HTTPException(400, "Too many items")
+    return items
+
+
+@app.post("/api/revise/{job_id}")
+async def revise(job_id: str, body: dict):
+    """Apply the user's storyboard edits, then a natural-language change."""
+    from planner import apply_client_edit, revise_plan
+    job = _owned_job(job_id, body.get("session_id"))
+    if job.get("status") not in ("planned", "done", "error") or not job.get("plan"):
+        raise HTTPException(409, "This job has no editable storyboard right now")
+    instruction = str(body.get("instruction") or "").strip()
+    try:
+        plan = apply_client_edit(_items_from_body(body), job["plan"], job.get("pool") or [])
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    params = job.get("params") or {}
+    notes = None
+    if instruction:
+        plan, notes = await asyncio.to_thread(
+            revise_plan, plan, job.get("pool") or [], instruction, params.get("storyline", ""),
+            params.get("tone"), int(params.get("target_duration_sec", 45)),
+            _job_secrets.get(job_id) or _get_env_key())
+    _set(job_id, plan=plan, revision_notes=notes)
+    with _jobs_lock:
+        job = _jobs[job_id]
+    return _plan_payload(job)
+
+
+@app.post("/api/render/{job_id}")
+async def render_plan(job_id: str, body: dict):
+    """Render the (possibly edited) storyboard."""
+    from planner import apply_client_edit, feedback_from_edit
+    job = _owned_job(job_id, body.get("session_id"))
+    if job.get("status") not in ("planned", "done", "error") or not job.get("plan"):
+        raise HTTPException(409, "This job has no storyboard to render")
+    try:
+        plan = apply_client_edit(_items_from_body(body), job["plan"], job.get("pool") or [])
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    title = body.get("title")
+    if not job.get("storyboard_feedback_logged"):
+        try:
+            ai_clips = {r.split(".")[0] for r in (job.get("ai_plan_refs") or [])}
+            ai_plan = [e for e in (job.get("pool") or []) if f"c{e.get('clip_index')}" in ai_clips]
+            n = feedback_from_edit(ai_plan, plan, job.get("pool") or [])
+            logging.info("[FEEDBACK] Logged %d storyboard sample(s)", n)
+            _set(job_id, persist=False, storyboard_feedback_logged=True)
+        except Exception as e:
+            logging.warning("[FEEDBACK] storyboard logging failed: %r", e)
+    params = dict(job.get("params") or {})
+    if "review_pass" in body:
+        params["review_pass"] = bool(body.get("review_pass"))
+    with _jobs_lock:
+        job["events"] = []
+    _set(job_id, plan=plan, params=params, status="running", progress=67, error=None,
+         message="Rendering…", result_path=None,
+         **({"title": str(title)[:60]} if isinstance(title, str) and title.strip() else {}))
+    threading.Thread(target=_job_thread, args=(job_id, "render"), daemon=True).start()
+    return {"job_id": job_id, "status": "running"}
+
+
+@app.post("/api/feedback/{job_id}")
+async def post_feedback(job_id: str, body: dict):
+    """Thumbs up/down on a finished edit — trains clip ranking."""
+    from planner import feedback_from_rating
+    job = _owned_job(job_id, body.get("session_id"))
+    if job.get("status") != "done":
+        raise HTTPException(409, "Only finished videos can be rated")
+    rating = str(body.get("rating") or "").lower()
+    if rating not in ("up", "down"):
+        raise HTTPException(400, "rating must be 'up' or 'down'")
+    n = feedback_from_rating(job.get("rendered_plan") or job.get("plan") or [],
+                             job.get("pool") or [], rating == "up")
+    _set(job_id, rating=rating)
+    return {"recorded": n}
 
 
 # =============================================================================
 #  STATUS / EVENTS / DOWNLOAD
 # =============================================================================
 
+_TERMINAL = ("done", "error", "planned")
+
+
 @app.get("/api/status/{job_id}")
 async def get_status(job_id: str, session_id: Optional[str] = None):
-    with _jobs_lock:
-        job = _jobs.get(job_id)
-    if not job or not _check_job_owner(job, session_id):
-        raise HTTPException(404, "Job not found")
+    job = _owned_job(job_id, session_id)
     return {
         "status":       job["status"],
-        "progress":     job["progress"],
-        "message":      job["message"],
+        "progress":     job.get("progress", 0),
+        "message":      job.get("message", ""),
         "error":        job.get("error"),
         "has_result":   bool(job.get("result_path")),
+        "has_plan":     bool(job.get("plan")),
         "clip_analysis": job.get("clip_analysis", []),
+        "review":       job.get("review"),
+        "rating":       job.get("rating"),
     }
 
 
 @app.get("/api/events/{job_id}")
 async def job_events(job_id: str, session_id: Optional[str] = None):
     """Server-Sent Events stream for live progress updates."""
-    with _jobs_lock:
-        job = _jobs.get(job_id)
-    if not job or not _check_job_owner(job, session_id):
-        raise HTTPException(404, "Job not found")
+    _owned_job(job_id, session_id)
 
     async def _generate():
-        import asyncio
         last_idx = 0
         last_ping = 0.0
+        loop = asyncio.get_event_loop()
         try:
             while True:
                 with _jobs_lock:
                     job = _jobs.get(job_id)
-                if not job:
+                    events = list(job["events"]) if job else []
+                    status = job["status"] if job else None
+                    error = job.get("error") if job else None
+                if job is None:
                     yield f"data: {json.dumps({'error': 'not found'})}\n\n"
                     break
-
-                events = job["events"]
                 if len(events) > last_idx:
                     for ev in events[last_idx:]:
                         yield f"data: {ev}\n\n"
                     last_idx = len(events)
-                    last_ping = asyncio.get_event_loop().time()
-
-                if job["status"] in ("done", "error"):
-                    yield f"data: {json.dumps({'done': True, 'status': job['status'], 'error': job.get('error')})}\n\n"
+                    last_ping = loop.time()
+                if status in _TERMINAL:
+                    yield f"data: {json.dumps({'done': True, 'status': status, 'error': error})}\n\n"
                     break
-
-                # Send a keepalive comment every 15 s so proxies don't drop the connection
-                now = asyncio.get_event_loop().time()
-                if now - last_ping >= 15:
+                if loop.time() - last_ping >= 15:
                     yield ": keepalive\n\n"
-                    last_ping = now
-
+                    last_ping = loop.time()
                 await asyncio.sleep(0.4)
         except (BrokenPipeError, GeneratorExit, ConnectionResetError):
             pass
 
-    return StreamingResponse(
-        _generate(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",
-        },
-    )
+    return StreamingResponse(_generate(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 @app.get("/api/download/{job_id}")
 async def download_result(job_id: str, session_id: Optional[str] = None):
-    with _jobs_lock:
-        job = _jobs.get(job_id)
-    if not job or not _check_job_owner(job, session_id):
-        raise HTTPException(404, "Job not found")
+    job = _owned_job(job_id, session_id)
     if job["status"] != "done":
         raise HTTPException(400, f"Job not complete (status: {job['status']})")
     result_path = job.get("result_path")
     if not result_path or not os.path.exists(result_path):
         raise HTTPException(404, "Output file not found on disk")
-    return FileResponse(
-        result_path,
-        media_type="video/mp4",
-        filename=job.get("filename", "output.mp4"),
-    )
+    return FileResponse(result_path, media_type="video/mp4", filename=job.get("filename", "output.mp4"))
 
 
 @app.delete("/api/job/{job_id}")
 async def delete_job(job_id: str, session_id: Optional[str] = None):
-    """Clean up a job and its output file."""
+    """Clean up a job, its output file and thumbnails."""
     with _jobs_lock:
         job = _jobs.get(job_id)
         if not job or not _check_job_owner(job, session_id):
             raise HTTPException(404, "Job not found")
         job = _jobs.pop(job_id, None)
-    result_path = job.get("result_path")
-    if result_path and os.path.exists(result_path):
-        try:
-            os.remove(result_path)
-        except Exception:
-            pass
+        _job_secrets.pop(job_id, None)
+    for p in [job.get("result_path"), *(job.get("thumbs") or {}).values()]:
+        if p and os.path.exists(p):
+            try:
+                os.remove(p)
+            except Exception:
+                pass
+    _forget_job_file(job_id)
     return {"deleted": job_id}
 
 
@@ -862,9 +1109,17 @@ async def delete_job(job_id: str, session_id: Optional[str] = None):
 
 @app.get("/api/health")
 async def health():
+    try:
+        import feedback
+        fb = feedback.stats()
+    except Exception:
+        fb = None
     return {
         "status": "ok",
         "api_key_set": bool(_get_env_key()),
+        "google_key_set": bool(os.getenv("GOOGLE_API_KEY")),
+        "transcriber": "gemini" if _use_gemini_transcripts() else "whisper",
+        "feedback": fb,
         "python": sys.version,
     }
 

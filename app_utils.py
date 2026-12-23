@@ -21,8 +21,14 @@ WHISPER_MAX_MB = 24  # OpenAI Whisper API limit (24 MB for safety)
 def split_video_to_chunks(path: str, max_mb: float = WHISPER_MAX_MB) -> List[str]:
     """
     Splits media into audio-only WAV chunks each under max_mb.
-    Returns a list of temp WAV file paths.
+    Returns a list of temp WAV file paths ([] when the clip has no audio).
     """
+    return [p for p, _ in split_video_to_chunks_with_offsets(path, max_mb)]
+
+
+def split_video_to_chunks_with_offsets(path: str, max_mb: float = WHISPER_MAX_MB):
+    """Like split_video_to_chunks but returns [(wav_path, start_sec)] so
+    per-chunk Whisper timestamps can be shifted back into clip time."""
 
     def _run_ffmpeg(cmd):
         try:
@@ -72,13 +78,13 @@ def split_video_to_chunks(path: str, max_mb: float = WHISPER_MAX_MB) -> List[str
 
     duration = _probe_duration_seconds(path)
     if not _probe_has_audio(path):
-        return [path]
+        return []
 
     max_bytes = int(max_mb * 1024 * 1024)
     target_bytes = int(max_bytes * 0.90)
     est_audio_bytes_per_second = 32000.0  # PCM 16-bit mono 16 kHz WAV ≈ 32 000 B/s
     base_chunk_duration = max(15.0, min(1200.0, target_bytes / est_audio_bytes_per_second))
-    out_paths: List[str] = []
+    out_paths = []
     start = 0.0
 
     while start < duration - 0.01:
@@ -111,7 +117,7 @@ def split_video_to_chunks(path: str, max_mb: float = WHISPER_MAX_MB) -> List[str
                 )
             seg_dur = max(0.20, seg_dur * 0.80)
 
-        out_paths.append(temp_path)
+        out_paths.append((temp_path, start))
         start += seg_dur
 
     return out_paths
@@ -121,6 +127,37 @@ def split_video_to_chunks(path: str, max_mb: float = WHISPER_MAX_MB) -> List[str
 # Transcription (with automatic splitting)
 # ---------------------------------------------------------------------------
 
+WHISPER_CACHE_VERSION = "whisper-1:verbose:v1"
+
+
+def _field(obj, name, default=None):
+    if isinstance(obj, dict):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def _whisper_chunk(client, chunk_path: str) -> dict:
+    """Transcribe one WAV chunk with word + segment timestamps."""
+    last_exc = None
+    for attempt in range(2):
+        try:
+            with open(chunk_path, "rb") as f:
+                return client.audio.transcriptions.create(
+                    model="whisper-1",
+                    file=f,
+                    response_format="verbose_json",
+                    timestamp_granularities=["word", "segment"],
+                )
+        except Exception as e:
+            last_exc = e
+            err = str(e).lower()
+            if ("error parsing the body" in err or "invalid file format" in err) and attempt == 0:
+                time.sleep(0.5)
+                continue
+            raise
+    raise last_exc  # pragma: no cover
+
+
 def transcribe_videos_with_split(
     video_paths: List[str],
     openai_api_key: Optional[str] = None,
@@ -128,72 +165,94 @@ def transcribe_videos_with_split(
 ) -> List[dict]:
     """
     Transcribe each video, splitting into WAV chunks if necessary.
-    Returns list of dicts {path, text}.
+
+    Returns list of dicts {path, text, segments, words}. segments/words carry
+    start/end times in CLIP seconds (chunk offsets already applied) — the
+    editor uses them to keep cuts out of the middle of words and to build
+    J/L-cuts. Results are cached by clip content, so regenerating (or
+    re-uploading the same file) never re-transcribes.
     """
-    from openai import OpenAI
+    import cache
 
-    client = OpenAI(api_key=openai_api_key)
     results: List[dict] = []
-    chunk_map: dict = {}
-
+    cached: dict = {}
     for path in video_paths:
+        hit = cache.get("whisper", cache.clip_key(path, WHISPER_CACHE_VERSION))
+        if isinstance(hit, dict) and "text" in hit:
+            cached[path] = hit
+
+    todo = [p for p in video_paths if p not in cached]
+    chunk_map: dict = {}
+    for path in todo:
         try:
-            chunk_map[path] = split_video_to_chunks(path)
+            chunk_map[path] = split_video_to_chunks_with_offsets(path)
         except Exception as e:
             print(f"⚠️ Split failed for {path}: {repr(e)}")
             chunk_map[path] = []
 
-    total_chunks = sum(len(chunks) for chunks in chunk_map.values())
-    processed_chunks = 0
+    total_chunks = sum(len(c) for c in chunk_map.values()) + len(cached)
+    processed = 0
+
+    def _tick():
+        if callable(progress_callback):
+            try:
+                progress_callback(processed, max(1, total_chunks))
+            except Exception:
+                pass
+
+    if cached:
+        processed += len(cached)
+        print(f"[CACHE] Reusing {len(cached)} cached transcript(s)")
+        _tick()
+
+    client = None
+    if todo:
+        from openai import OpenAI
+        client = OpenAI(api_key=openai_api_key)
 
     for path in video_paths:
+        if path in cached:
+            results.append({"path": path, **{k: cached[path].get(k) for k in ("text", "segments", "words")}})
+            continue
+        texts: List[str] = []
+        segments: List[dict] = []
+        words: List[dict] = []
+        all_ok = True
         try:
-            chunks = chunk_map.get(path, [])
-            chunk_results = []
-            for chunk in chunks:
+            for chunk, offset in chunk_map.get(path, []):
                 try:
-                    tx = None
-                    last_exc = None
-                    for attempt in range(2):
-                        try:
-                            with open(chunk, "rb") as f:
-                                tx = client.audio.transcriptions.create(
-                                    model="whisper-1", file=f
-                                )
-                            break
-                        except Exception as e:
-                            last_exc = e
-                            err = str(e).lower()
-                            if (
-                                ("error parsing the body" in err or "invalid file format" in err)
-                                and attempt == 0
-                            ):
-                                time.sleep(0.5)
-                                continue
-                            raise
-                    if tx is None and last_exc is not None:
-                        raise last_exc
-                    text = getattr(tx, "text", "") or ""
-                    chunk_results.append(text)
+                    tx = _whisper_chunk(client, chunk)
+                    texts.append(_field(tx, "text", "") or "")
+                    for seg in _field(tx, "segments", None) or []:
+                        segments.append({
+                            "start": round(float(_field(seg, "start", 0.0)) + offset, 3),
+                            "end": round(float(_field(seg, "end", 0.0)) + offset, 3),
+                            "text": str(_field(seg, "text", "") or "").strip(),
+                        })
+                    for w in _field(tx, "words", None) or []:
+                        words.append({
+                            "start": round(float(_field(w, "start", 0.0)) + offset, 3),
+                            "end": round(float(_field(w, "end", 0.0)) + offset, 3),
+                            "word": str(_field(w, "word", "") or "").strip(),
+                        })
                 except Exception as e:
+                    all_ok = False
                     print(f"⚠️ Transcription failed for chunk {chunk}: {repr(e)}")
-                    chunk_results.append("")
                 finally:
-                    processed_chunks += 1
-                    if callable(progress_callback):
-                        try:
-                            progress_callback(processed_chunks, total_chunks)
-                        except Exception:
-                            pass
+                    processed += 1
+                    _tick()
                     if chunk != path:
                         try:
                             os.remove(chunk)
                         except Exception:
                             pass
-            results.append({"path": path, "text": " ".join(chunk_results)})
         except Exception as e:
+            all_ok = False
             print(f"⚠️ Transcription failed for {path}: {repr(e)}")
-            results.append({"path": path, "text": ""})
+        entry = {"text": " ".join(t for t in texts if t).strip(), "segments": segments, "words": words}
+        if all_ok:
+            cache.put("whisper", cache.clip_key(path, WHISPER_CACHE_VERSION), entry)
+        results.append({"path": path, **entry})
 
     return results
 

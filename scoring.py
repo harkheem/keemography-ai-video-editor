@@ -201,7 +201,12 @@ _VISUAL_DEFAULT: Dict = {
     "audio_energy": None,      # mean RMS energy of the clip's own audio
     "face_ratio": None,        # fraction of sampled frames containing a face
     "vis_sig": None,           # 24-dim colour histogram for scene similarity
-    "segments": [],   # populated for clips > 20 s with 2+ distinct good windows
+    "face_center": None,       # median [x, y] of detected faces — reframing focus
+    "tags": [],                # vision keywords — lexical matching for silent clips
+    "moments": [],             # distinct usable shots inside the clip (timeline order)
+    "speech_segments": [],     # Gemini transcript (TRANSCRIBER=gemini only)
+    "analyzed": False,         # True once a vision model actually described the clip
+    "segments": [],   # alias of moments when 2+ exist (editor multi-window expansion)
 }
 
 
@@ -209,7 +214,8 @@ def _visual_default() -> Dict:
     """Fresh default meta — dict(_VISUAL_DEFAULT) shared one mutable segments
     list across every fallback clip; this returns an independent copy."""
     d = dict(_VISUAL_DEFAULT)
-    d["segments"] = []
+    for k in ("segments", "moments", "tags", "speech_segments"):
+        d[k] = []
     return d
 
 
@@ -361,472 +367,455 @@ def _visual_signature(video_path: str, duration: float) -> Optional[List[float]]
     return [round(float(v), 5) for v in (sig / norm)]
 
 
+def _face_stats(video_path: str, duration: float) -> Tuple[Optional[float], Optional[List[float]]]:
+    """(face_ratio, face_center) from 6 evenly spaced frames.
+
+    face_ratio  — fraction of sampled frames with a detectable face (0-1)
+    face_center — median [x, y] (0-1, frame-relative) of the largest face per
+                  frame; steers reframing crops (9:16 from landscape, mixed
+                  orientation canvases) toward the subject instead of the
+                  geometric centre. None when no face is found.
+    """
+    try:
+        import cv2  # type: ignore
+    except ImportError:
+        return None, None
+    try:
+        cascade = cv2.CascadeClassifier(
+            cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+        if cascade.empty():
+            return None, None
+        fw, fh = 256, 144
+        frames = _extract_tiny_frames(video_path, duration, n=6, w=fw, h=fh)
+        if not frames:
+            return None, None
+        hits = 0
+        centers: List[Tuple[float, float]] = []
+        for f in frames:
+            gray = cv2.equalizeHist(cv2.cvtColor(f, cv2.COLOR_RGB2GRAY))
+            faces = cascade.detectMultiScale(gray, scaleFactor=1.08, minNeighbors=7,
+                                             minSize=(28, 28))
+            if len(faces) > 0:
+                hits += 1
+                x, y, w, h = max(faces, key=lambda b: b[2] * b[3])
+                centers.append(((x + w / 2) / fw, (y + h / 2) / fh))
+        ratio = round(hits / len(frames), 3)
+        center = None
+        if centers:
+            center = [round(float(np.median([c[0] for c in centers])), 3),
+                      round(float(np.median([c[1] for c in centers])), 3)]
+        return ratio, center
+    except Exception:
+        return None, None
+
+
+# ---------------------------------------------------------------------------
+# Story-agnostic vision analysis (cacheable by clip content)
+# ---------------------------------------------------------------------------
+# The vision models describe WHAT IS IN the clip — shots, emotion, quality,
+# grounded timestamps, distinct moments — without seeing the storyline. That
+# makes the expensive per-clip call cacheable across stories and tones, and
+# moves "how well does this fit the story" into _story_fit_pass, which sees
+# ALL clips at once and can score them against each other instead of in
+# isolation.
+
+VISION_PROMPT_VERSION = "v3"
+SENSORY_VERSION = "sensory-v2"
+_SHOT_TYPES = ["close_up", "medium", "wide", "extreme_wide", "action",
+               "talking_head", "product", "landscape", "broll"]
+_EMOTIONS = ["exciting", "calm", "tense", "happy", "sad", "inspiring", "neutral", "dramatic"]
+_ROLES = ["hook", "development", "turn", "payoff", "broll"]
+
+
+def _vision_schema(with_speech: bool) -> dict:
+    moment = {
+        "type": "object",
+        "properties": {
+            "start_sec": {"type": "number"},
+            "end_sec": {"type": "number"},
+            "shot_type": {"type": "string", "enum": _SHOT_TYPES},
+            "emotion": {"type": "string", "enum": _EMOTIONS},
+            "visual_score": {"type": "number"},
+            "description": {"type": "string"},
+        },
+        "required": ["start_sec", "end_sec", "shot_type", "emotion", "visual_score", "description"],
+    }
+    props = {
+        "description": {"type": "string"},
+        "tags": {"type": "array", "items": {"type": "string"}},
+        "shot_type": {"type": "string", "enum": _SHOT_TYPES},
+        "emotion": {"type": "string", "enum": _EMOTIONS},
+        "visual_quality": {"type": "number"},
+        "best_moment_sec": {"type": "number"},
+        "emotional_peak_sec": {"type": "number"},
+        "trim_start_sec": {"type": "number"},
+        "trim_end_sec": {"type": "number"},
+        "moments": {"type": "array", "items": moment},
+    }
+    required = ["description", "tags", "shot_type", "emotion", "visual_quality",
+                "best_moment_sec", "emotional_peak_sec", "trim_start_sec", "trim_end_sec", "moments"]
+    if with_speech:
+        props["speech"] = {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"start": {"type": "number"}, "end": {"type": "number"},
+                               "text": {"type": "string"}},
+                "required": ["start", "end", "text"],
+            },
+        }
+        required.append("speech")
+    return {"type": "object", "properties": props, "required": required}
+
+
+def _vision_instructions(clip_duration: float, sensory_hint: str, audio_hint: str,
+                         with_speech: bool, frames_only: bool = False) -> str:
+    d = round(clip_duration, 1)
+    lines = [
+        f"You are a professional cinematographer logging a {d}s raw clip for an editor.",
+        audio_hint + sensory_hint,
+        ("You are given timestamped still frames from the clip (no motion or audio)."
+         if frames_only else
+         "Watch the full clip including motion, pacing, audio and visual quality."),
+        f"ALL timestamps are seconds from clip start, within [0.0, {d}].",
+        "Fields:",
+        "- description: 1-2 sentences, concrete: who/what, action, setting, light.",
+        "- tags: 3-8 lowercase keywords (subjects, actions, places, objects).",
+        "- shot_type / emotion: dominant values for the whole clip.",
+        "- visual_quality 0-1: sharpness, exposure, composition, stability.",
+        "- best_moment_sec: the single most striking moment you actually saw.",
+        "- emotional_peak_sec: when emotion visibly/audibly peaks (laughter, tears, cheer, kiss); -1 if none.",
+        "- trim_start_sec / trim_end_sec: the best usable window — enter on a natural start "
+        "(action begins, look up, door opens), exit when the action or line completes.",
+        "- moments: the clip's distinct usable shots in timeline order. Clips under 8s: at most one. "
+        "Longer clips: every genuinely distinct usable section (1.5-10s each, up to 4), "
+        "skipping shaky, blurry or dead footage. visual_score 0-1 each.",
+    ]
+    if with_speech:
+        lines.append("- speech: every spoken sentence with start/end seconds and verbatim text; [] if none.")
+    lines.append("Return only the JSON object.")
+    return "\n".join(l for l in lines if l)
+
+
+def _parse_vision_result(parsed: Dict, clip_duration: float) -> Dict:
+    """Validate/clamp a vision model reply into the internal metadata shape."""
+    def _f(v) -> Optional[float]:
+        if v is None:
+            return None
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return None
+
+    def _clamp(v: Optional[float]) -> Optional[float]:
+        if v is None or v < 0:
+            return None
+        return max(0.0, min(clip_duration, v)) if clip_duration > 0 else v
+
+    vq = max(0.0, min(1.0, _f(parsed.get("visual_quality")) or 0.5))
+    bm = _clamp(_f(parsed.get("best_moment_sec")))
+    ep = _clamp(_f(parsed.get("emotional_peak_sec")))
+    ts, te = _clamp(_f(parsed.get("trim_start_sec"))), _clamp(_f(parsed.get("trim_end_sec")))
+    if ts is None or te is None or te - ts < 1.0:
+        ts = te = None
+
+    moments = []
+    for seg in (parsed.get("moments") or parsed.get("segments") or [])[:4]:
+        if not isinstance(seg, dict):
+            continue
+        s, e = _clamp(_f(seg.get("start_sec"))), _clamp(_f(seg.get("end_sec")))
+        if s is None or e is None or e - s < 1.5:
+            continue
+        moments.append({
+            "start_sec": round(s, 3),
+            "end_sec": round(e, 3),
+            "best_moment_sec": round((s + e) / 2, 3),
+            "shot_type": str(seg.get("shot_type") or parsed.get("shot_type") or "unknown"),
+            "emotion": str(seg.get("emotion") or parsed.get("emotion") or "neutral"),
+            "narrative_role": str(seg.get("narrative_role") or "development"),
+            "visual_score": max(0.0, min(1.0, _f(seg.get("visual_score")) or 0.5)),
+            "description": str(seg.get("description") or ""),
+        })
+    moments.sort(key=lambda m: m["start_sec"])
+
+    speech_segments = []
+    for sp in parsed.get("speech") or []:
+        if not isinstance(sp, dict):
+            continue
+        s, e = _clamp(_f(sp.get("start"))), _clamp(_f(sp.get("end")))
+        if s is None or e is None or e <= s:
+            continue
+        speech_segments.append({"start": round(s, 3), "end": round(e, 3),
+                                "text": str(sp.get("text") or "").strip()})
+
+    tags = [str(t).strip().lower() for t in (parsed.get("tags") or []) if str(t).strip()][:8]
+    return {
+        "description": str(parsed.get("description") or ""),
+        "tags": tags,
+        "shot_type": str(parsed.get("shot_type") or "unknown"),
+        "emotion": str(parsed.get("emotion") or "neutral"),
+        "visual_quality": round(vq, 4),
+        "best_moment_sec": bm,
+        "emotional_peak_sec": ep,
+        "trim_start_sec": ts,
+        "trim_end_sec": te,
+        "moments": moments,
+        "speech_segments": speech_segments,
+        "analyzed": True,
+    }
+
+
+def _hints(audio_profile: Optional[Dict], sensory: Optional[Dict]) -> Tuple[str, str]:
+    audio_hint = ""
+    if audio_profile:
+        audio_hint = (f"Measured audio: energy={audio_profile.get('energy_label')}, "
+                      f"loudest at {audio_profile.get('peak_energy_sec')}s.\n")
+    parts = []
+    if sensory:
+        if sensory.get("motion") is not None:
+            parts.append(f"measured motion {sensory['motion']:.2f}/1.0")
+        if sensory.get("face_ratio") is not None:
+            parts.append(f"faces in {int(sensory['face_ratio'] * 100)}% of sampled frames")
+    sensory_hint = ("Local sensor readings: " + ", ".join(parts) + ".\n") if parts else ""
+    return audio_hint, sensory_hint
+
+
 def _describe_clip_visually_gemini(
     video_path: str,
     clip_duration: float,
     google_api_key: str,
-    story: str,
-    tone: str,
-    story_beats: Optional[List[str]] = None,
     audio_profile: Optional[Dict] = None,
-    sensory: Optional[Dict] = None,   # {motion: 0-1, face_ratio: 0-1} local probes
-) -> Dict:
-    """
-    Analyze a video clip using Gemini 2.5 Flash with native video input —
-    the PRIMARY analysis path. Gemini receives the actual video file (not
-    just frames), so it sees motion, timing, pacing, and hears the audio;
-    its timestamps are grounded in the real stream rather than interpolated
-    between sampled stills.
-    """
+    sensory: Optional[Dict] = None,
+    with_speech: bool = False,
+) -> Optional[Dict]:
+    """PRIMARY path: Gemini watches the actual video (motion + audio), returns
+    schema-enforced JSON with grounded timestamps. None on failure."""
+    from gemini_client import video_json
+    audio_hint, sensory_hint = _hints(audio_profile, sensory)
+    prompt = _vision_instructions(clip_duration, sensory_hint, audio_hint, with_speech)
     try:
-        import google.generativeai as genai  # type: ignore
-        genai.configure(api_key=google_api_key)
-
-        model = genai.GenerativeModel("gemini-2.5-flash")
-
-        # Upload video to Gemini Files API
-        video_file = genai.upload_file(video_path)
-
-        # Wait for processing
-        import time
-        while video_file.state.name == "PROCESSING":
-            time.sleep(1)
-            video_file = genai.get_file(video_file.name)
-
-        if video_file.state.name != "ACTIVE":
-            print(f"⚠️ [GEMINI] {os.path.basename(video_path)} not ACTIVE after upload: {video_file.state.name}")
-            return _visual_default()
-
-        beats_text = ", ".join(story_beats[:4]) if story_beats else "hook, development, payoff"
-        audio_hint = ""
-        if audio_profile:
-            audio_hint = (
-                f"Audio analysis: energy={audio_profile['energy_label']}, "
-                f"peak at {audio_profile['peak_energy_sec']}s. "
-                "Use peak_energy_sec as a strong signal for best_moment_sec when relevant.\n"
-            )
-        sensory_hint = ""
-        if sensory:
-            _parts = []
-            if sensory.get("motion") is not None:
-                _parts.append(f"measured motion level {sensory['motion']:.2f}/1.0")
-            if sensory.get("face_ratio") is not None:
-                _parts.append(f"faces visible in {int(sensory['face_ratio'] * 100)}% of sampled frames")
-            if _parts:
-                sensory_hint = "Local sensor readings: " + ", ".join(_parts) + ".\n"
-        prompt = (
-            f"You are a professional cinematographer analyzing a {round(clip_duration, 1)}s raw video clip for a short-form edit.\n"
-            f"Story context: {(story or '')[:300]}\n"
-            f"Narrative beats to serve: {beats_text}\n"
-            f"Edit tone: {tone or 'cinematic'}\n"
-            f"{audio_hint}{sensory_hint}\n"
-            "Watch the full video including motion, pacing, audio tone, and visual quality.\n"
-            "ALL timestamps must be grounded in the actual video timeline: seconds from clip "
-            f"start, within [0.0, {round(clip_duration, 1)}]. Never estimate outside that range.\n"
-            "Return ONLY strict JSON with these exact fields:\n"
-            '{"description": "1-2 sentence visual summary", '
-            '"shot_type": "close_up|medium|wide|extreme_wide|action|talking_head|product|landscape|broll", '
-            '"emotion": "exciting|calm|tense|happy|sad|inspiring|neutral|dramatic", '
-            '"visual_quality": 0.0-1.0, '
-            '"story_relevance": 0.0-1.0, '
-            '"narrative_role": "hook|development|turn|payoff|broll", '
-            '"best_moment_sec": "float — the single most cinematic moment you actually saw", '
-            '"emotional_peak_sec": "float — when emotion visibly/audibly peaks (laughter, tears, cheer, kiss); null if none", '
-            '"trim_start_sec": "float — recommended in-point at a natural entry (action start, look up, door opens)", '
-            '"trim_end_sec": "float — recommended out-point at a natural exit (action completes, beat lands)", '
-            '"segments": "ONLY when the clip is longer than 20s AND contains 2-3 genuinely distinct high-quality sections '
-            'separated by 3s+ gaps: array of {start_sec, end_sec, narrative_role, emotion, visual_score 0-1, description}, '
-            'sorted by visual_score descending. Otherwise []"}'
-        )
-
-        response = model.generate_content([video_file, prompt])
-
-        # Clean up the uploaded file to avoid storage buildup
-        try:
-            genai.delete_file(video_file.name)
-        except Exception:
-            pass
-
-        raw = (response.text or "").strip()
-        raw = re.sub(r"^```[a-z]*\n?", "", raw).rstrip("`").strip()
-        parsed = json.loads(raw)
-
-        vq = max(0.0, min(1.0, float(parsed.get("visual_quality", 0.5))))
-        sr = max(0.0, min(1.0, float(parsed.get("story_relevance", 0.5))))
-
-        def _safe_float(key: str) -> Optional[float]:
-            v = parsed.get(key)
-            if v is None:
-                return None
-            try:
-                return float(v)
-            except Exception:
-                return None
-
-        bm = _safe_float("best_moment_sec")
-        ep = _safe_float("emotional_peak_sec")
-        ts_start = _safe_float("trim_start_sec")
-        ts_end = _safe_float("trim_end_sec")
-
-        if bm is not None:
-            bm = max(0.0, min(clip_duration, bm))
-        if ep is not None:
-            ep = max(0.0, min(clip_duration, ep))
-        if ts_start is not None and ts_end is not None:
-            ts_start = max(0.0, ts_start)
-            ts_end = min(clip_duration, ts_end)
-            if ts_end - ts_start < 1.0:
-                ts_start = ts_end = None
-        else:
-            ts_start = ts_end = None
-
-        parsed_segs = parsed.get("segments") or []
-        validated_segs = []
-        if isinstance(parsed_segs, list):
-            for seg in parsed_segs[:3]:
-                if not isinstance(seg, dict):
-                    continue
-                try:
-                    s_start = float(seg["start_sec"])
-                    s_end = float(seg["end_sec"])
-                except (KeyError, TypeError, ValueError):
-                    continue
-                s_start = max(0.0, min(clip_duration, s_start))
-                s_end = max(0.0, min(clip_duration, s_end))
-                if s_end - s_start < 1.5:
-                    continue
-                validated_segs.append({
-                    "start_sec": round(s_start, 3),
-                    "end_sec": round(s_end, 3),
-                    "best_moment_sec": round((s_start + s_end) / 2, 3),
-                    "narrative_role": str(seg.get("narrative_role", "development")),
-                    "emotion": str(seg.get("emotion", "neutral")),
-                    "visual_score": max(0.0, min(1.0, float(seg.get("visual_score", 0.5)))),
-                    "description": str(seg.get("description", "")),
-                })
-
-        return {
-            "description": str(parsed.get("description", "")),
-            "shot_type": str(parsed.get("shot_type", "unknown")),
-            "emotion": str(parsed.get("emotion", "neutral")),
-            "visual_score": round(0.40 * vq + 0.60 * sr, 4),
-            "visual_quality": round(vq, 4),
-            "story_relevance": round(sr, 4),
-            "narrative_role": str(parsed.get("narrative_role", "development")),
-            "best_moment_sec": bm,
-            "emotional_peak_sec": ep,
-            "trim_start_sec": ts_start,
-            "trim_end_sec": ts_end,
-            "segments": validated_segs,
-        }
-    except Exception as _e:
-        # The legacy SDK embeds the API key in error URLs — redact it so it
-        # never lands in server/Railway logs.
-        _msg = repr(_e)
-        if google_api_key:
-            _msg = _msg.replace(google_api_key, "***REDACTED***")
-        print(f"⚠️ [GEMINI] Analysis failed for {os.path.basename(video_path)}: {_msg}")
-        return _visual_default()
+        parsed = video_json(video_path, prompt, google_api_key, schema=_vision_schema(with_speech))
+        return _parse_vision_result(parsed, clip_duration)
+    except Exception as e:
+        print(f"⚠️ [GEMINI] Analysis failed for {os.path.basename(video_path)}: {e}")
+        return None
 
 
 def _describe_clip_visually(
-    frames_with_ts: List[Tuple[str, float]],   # (base64, timestamp_sec)
+    frames_with_ts: List[Tuple[str, float]],
     clip_duration: float,
     api_key: str,
-    story: str,
-    tone: str,
-    story_beats: Optional[List[str]] = None,
     audio_profile: Optional[Dict] = None,
-    sensory: Optional[Dict] = None,   # {motion: 0-1, face_ratio: 0-1} local probes
-) -> Dict:
-    """
-    Send timestamped frames to GPT-4o vision.
-    Returns shot analysis PLUS vision-guided trim recommendation:
-      best_moment_sec  — single most cinematic/relevant moment
-      trim_start_sec   — recommended trim window start
-      trim_end_sec     — recommended trim window end
-    """
+    sensory: Optional[Dict] = None,
+) -> Optional[Dict]:
+    """FALLBACK path: GPT-4o on timestamped stills (no motion/audio awareness;
+    timestamps are estimates between frames). None on failure."""
     if not frames_with_ts or not api_key:
-        print(f"⚠️ [GPT4V] No frames or no API key — skipping vision analysis, using defaults")
-        return _visual_default()
+        return None
     try:
-        from openai import OpenAI
-        client = OpenAI(api_key=api_key)
-
-        # Build a human-readable frame index for GPT to reference
-        frame_index_desc = ", ".join(
-            f"frame_{i+1} @ {ts:.2f}s" for i, (_, ts) in enumerate(frames_with_ts[:5])
+        from llm import chat_json
+        audio_hint, sensory_hint = _hints(audio_profile, sensory)
+        frame_index = ", ".join(f"frame_{i+1} @ {ts:.2f}s" for i, (_, ts) in enumerate(frames_with_ts[:8]))
+        text = (_vision_instructions(clip_duration, sensory_hint, audio_hint, False, frames_only=True)
+                + f"\nFrame index: {frame_index}\nJSON keys: "
+                + ", ".join(_vision_schema(False)["required"]))
+        content: List[Dict] = [{"type": "text", "text": text}]
+        for b64, _ in frames_with_ts[:8]:
+            content.append({"type": "image_url",
+                            "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "low"}})
+        parsed = chat_json(
+            [{"role": "system", "content": "You are a professional cinematographer. Output strict JSON only."},
+             {"role": "user", "content": content}],
+            api_key=api_key, purpose="vision", max_tokens=900, model="gpt-4o",
         )
+        return _parse_vision_result(parsed, clip_duration)
+    except Exception as e:
+        print(f"⚠️ [GPT4V] Analysis failed: {e!r}")
+        return None
 
-        content: List[Dict] = [
-            {
-                "type": "text",
-                "text": json.dumps({
-                    "task": (
-                        "Analyze these timestamped video frames. "
-                        "Return ONLY strict JSON — no markdown, no commentary."
-                    ),
-                    "clip_duration_sec": round(clip_duration, 2),
-                    "frame_index": frame_index_desc,
-                    "story_context": (story or "")[:300],
-                    "story_beats": (story_beats or [])[:4],
-                    "tone": tone or "cinematic",
-                    "audio_profile": audio_profile or {},
-                    "sensory_profile": sensory or {},
-                    "return_fields": {
-                        "description": "1-2 sentence visual description of what is happening",
-                        "shot_type": "one of: close_up | medium | wide | extreme_wide | action | talking_head | product | landscape | broll",
-                        "emotion": "one of: exciting | calm | tense | happy | sad | inspiring | neutral | dramatic",
-                        "visual_quality": "float 0.0-1.0: sharpness, composition, lighting quality",
-                        "story_relevance": "float 0.0-1.0: how visually relevant is this clip to story_context",
-                        "narrative_role": "one of: hook | development | turn | payoff | broll",
-                        "best_moment_sec": (
-                            "float: timestamp (in seconds) of the single most cinematic / "
-                            "emotionally peak moment visible in the frames. Must be within clip_duration_sec."
-                        ),
-                        "emotional_peak_sec": (
-                            "float or null: timestamp where emotion visibly peaks in the frames "
-                            "(laughter, tears, embrace, celebration). Must be within clip_duration_sec; "
-                            "null when no clear emotional peak is visible."
-                        ),
-                        "trim_start_sec": (
-                            "float: recommended trim start (seconds from clip start). "
-                            "Center your recommendation around best_moment_sec. "
-                            "Must be >= 0 and < trim_end_sec."
-                        ),
-                        "trim_end_sec": (
-                            "float: recommended trim end (seconds from clip start). "
-                            "Aim for a natural ending — a beat, cut point, or composition change. "
-                            "Must be <= clip_duration_sec."
-                        ),
-                        "segments": (
-                            "ONLY include when clip_duration_sec > 20 AND there are 2 or 3 genuinely "
-                            "distinct, high-quality sections separated by gaps of 3+ seconds. "
-                            "Array of objects, each: {start_sec: float, end_sec: float, "
-                            "narrative_role: hook|development|turn|payoff|broll, "
-                            "emotion: exciting|calm|tense|happy|sad|inspiring|neutral|dramatic, "
-                            "visual_score: float 0-1, description: str}. "
-                            "Sort by visual_score descending. "
-                            "Omit key entirely (or use []) if clip has only one good section."
-                        ),
-                    },
-                }),
-            }
-        ]
-        for b64, _ in frames_with_ts[:5]:
-            content.append({
-                "type": "image_url",
-                "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "low"},
-            })
 
-        response = client.chat.completions.create(
-            model="gpt-4o",
-            messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        "You are a professional cinematographer and video editor. "
-                        "Given timestamped frames from a raw clip, identify the peak visual moment "
-                        "and recommend the ideal trim window for a short-form edit. "
-                        "Return strict JSON only. No markdown fences. No text outside JSON."
-                    ),
-                },
-                {"role": "user", "content": content},
-            ],
-            max_tokens=500,
-            temperature=0.0,
-            response_format={"type": "json_object"},
+def _probe_duration_ffprobe(path: str) -> float:
+    import subprocess
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", path],
+            capture_output=True, text=True, check=True,
         )
-        raw = (response.choices[0].message.content or "").strip()
-        raw = re.sub(r"^```[a-z]*\n?", "", raw).rstrip("`").strip()
-        parsed = json.loads(raw)
+        return float((out.stdout or "0").strip() or "0")
+    except Exception:
+        return 0.0
 
-        vq = max(0.0, min(1.0, float(parsed.get("visual_quality", 0.5))))
-        sr = max(0.0, min(1.0, float(parsed.get("story_relevance", 0.5))))
 
-        # Validate and clamp vision trim values
-        def _safe_float(key: str) -> Optional[float]:
-            v = parsed.get(key)
-            if v is None:
-                return None
-            try:
-                return float(v)
-            except Exception:
-                return None
+def _sensory_probe(path: str) -> Dict:
+    """Local, zero-API-cost signals. Cached by clip content."""
+    import cache
+    key = cache.clip_key(path, SENSORY_VERSION)
+    hit = cache.get("sensory", key)
+    if isinstance(hit, dict) and "duration_sec" in hit:
+        return hit
+    dur = _probe_duration_ffprobe(path)
+    audio_profile = _audio_energy_profile(path)
+    face_ratio, face_center = _face_stats(path, dur)
+    res = {
+        "duration_sec": dur,
+        "audio_profile": audio_profile,
+        "audio_energy": (audio_profile or {}).get("avg_energy"),
+        "motion": _motion_profile(path),
+        "face_ratio": face_ratio,
+        "face_center": face_center,
+        "vis_sig": _visual_signature(path, dur),
+    }
+    if dur > 0:
+        cache.put("sensory", key, res)
+    return res
 
-        bm = _safe_float("best_moment_sec")
-        ep = _safe_float("emotional_peak_sec")
-        ts_start = _safe_float("trim_start_sec")
-        ts_end   = _safe_float("trim_end_sec")
 
-        # Clamp to valid range
-        if bm is not None:
-            bm = max(0.0, min(clip_duration, bm))
-        if ep is not None:
-            ep = max(0.0, min(clip_duration, ep))
-        if ts_start is not None and ts_end is not None:
-            ts_start = max(0.0, ts_start)
-            ts_end   = min(clip_duration, ts_end)
-            # Reject if the window is too small or inverted
-            if ts_end - ts_start < 1.0:
-                ts_start = ts_end = None
-        else:
-            ts_start = ts_end = None
-
-        # Parse multi-segment annotations (only present for long clips)
-        parsed_segs = parsed.get("segments") or []
-        validated_segs = []
-        if isinstance(parsed_segs, list):
-            for seg in parsed_segs[:3]:   # cap at 3 segments per clip
-                if not isinstance(seg, dict):
-                    continue
-                try:
-                    s_start = float(seg["start_sec"])
-                    s_end   = float(seg["end_sec"])
-                except (KeyError, TypeError, ValueError):
-                    continue
-                s_start = max(0.0, min(clip_duration, s_start))
-                s_end   = max(0.0, min(clip_duration, s_end))
-                if s_end - s_start < 1.5:
-                    continue  # too short to be useful
-                validated_segs.append({
-                    "start_sec":       round(s_start, 3),
-                    "end_sec":         round(s_end,   3),
-                    "best_moment_sec": round((s_start + s_end) / 2, 3),
-                    "narrative_role":  str(seg.get("narrative_role", "development")),
-                    "emotion":         str(seg.get("emotion",        "neutral")),
-                    "visual_score":    max(0.0, min(1.0, float(seg.get("visual_score", 0.5)))),
-                    "description":     str(seg.get("description", "")),
-                })
-
-        return {
-            "description":    str(parsed.get("description", "")),
-            "shot_type":      str(parsed.get("shot_type", "unknown")),
-            "emotion":        str(parsed.get("emotion", "neutral")),
-            "visual_score":   round(0.40 * vq + 0.60 * sr, 4),
-            "visual_quality":  round(vq, 4),
-            "story_relevance": round(sr, 4),
-            "narrative_role": str(parsed.get("narrative_role", "development")),
-            "best_moment_sec": bm,
-            "emotional_peak_sec": ep,
-            "trim_start_sec":  ts_start,
-            "trim_end_sec":    ts_end,
-            "segments":        validated_segs,
-        }
-    except Exception as _e:
-        print(f"⚠️ [GPT4V] Analysis failed: {repr(_e)}")
-        return _visual_default()
+def _vision_workers() -> int:
+    try:
+        return max(1, min(16, int(os.getenv("VISION_WORKERS", "4"))))
+    except ValueError:
+        return 4
 
 
 def _score_clips_visually(
     transcriptions: List[Dict],
-    story: str,
-    tone: str,
     api_key: Optional[str],
-    max_workers: int = 2,  # 2 instead of 4 — each worker holds frame data in RAM
-    story_beats: Optional[List[str]] = None,
-    progress_callback: Optional[callable] = None,  # (done: int, total: int, clip_name: str)
-    vision_mode: str = "auto",  # "auto" | "gemini" | "gpt4o" (A/B comparison uses forced modes)
-) -> Tuple[Dict[str, Dict], int]:  # returns (visual_meta, failed_count)
-    """
-    Run visual analysis concurrently for all clips.
+    max_workers: Optional[int] = None,
+    progress_callback: Optional[callable] = None,  # (done, total, clip_name)
+    vision_mode: str = "auto",   # "auto" | "gemini" | "gpt4o" (A/B uses forced modes)
+    with_speech: bool = False,   # ask Gemini for timestamped speech (TRANSCRIBER=gemini)
+) -> Tuple[Dict[str, Dict], int]:
+    """Analyse every clip (sensory probes + vision), concurrently, with cache.
 
-    PRIMARY path: Gemini 2.5 Flash native video (set GOOGLE_API_KEY) — sees
-    motion + hears audio, returns grounded timestamps.
-    FALLBACK: GPT-4o frame sampling (OPENAI_API_KEY only).
-    vision_mode forces one path for A/B comparison runs.
-    Returns a dict keyed by clip path.
-    Calls progress_callback(done, total, clip_name) after each clip finishes.
+    Returns ({path: meta}, failed_count). meta is story-agnostic; story fit
+    is added afterwards by _story_fit_pass.
     """
+    import cache
+    from gemini_client import gemini_model
+
     google_api_key = os.getenv("GOOGLE_API_KEY")
 
-    def _probe_duration(path: str) -> float:
-        import subprocess
-        try:
-            out = subprocess.run(
-                ["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                 "-of", "default=noprint_wrappers=1:nokey=1", path],
-                capture_output=True, text=True, check=True,
-            )
-            return float((out.stdout or "0").strip() or "0")
-        except Exception:
-            return 0.0
-
-    def _analyse(t: Dict) -> Tuple[str, Dict]:
+    def _analyse(t: Dict) -> Tuple[str, Dict, bool]:
         path = t.get("path", "")
         if not path or not os.path.exists(path):
-            return path, _visual_default()
-        clip_dur = _probe_duration(path)
+            return path, _visual_default(), False
+        sensory = _sensory_probe(path)
+        clip_dur = float(sensory.get("duration_sec") or 0.0)
+        hints = {"motion": sensory.get("motion"), "face_ratio": sensory.get("face_ratio")}
+        result: Optional[Dict] = None
 
-        # Local sensory probes run FIRST so both vision models receive them as
-        # hints, and their numeric values feed rel_scores directly afterwards.
-        audio_profile = _audio_energy_profile(path)
-        motion = _motion_profile(path)
-        face_ratio = _face_profile(path, clip_dur)
-        vis_sig = _visual_signature(path, clip_dur)
-        sensory_hints = {"motion": motion, "face_ratio": face_ratio}
+        use_gemini = bool(google_api_key) and vision_mode in ("auto", "gemini")
+        if use_gemini:
+            key = cache.clip_key(path, "gemini", gemini_model(), VISION_PROMPT_VERSION,
+                                 "speech" if with_speech else "nospeech")
+            result = cache.get("vision", key)
+            if not isinstance(result, dict):
+                result = _describe_clip_visually_gemini(
+                    path, clip_dur, google_api_key, sensory.get("audio_profile"), hints, with_speech)
+                if result:
+                    cache.put("vision", key, result)
+        if result is None and (vision_mode != "gemini" or not google_api_key):
+            key = cache.clip_key(path, "gpt4o", VISION_PROMPT_VERSION)
+            result = cache.get("vision", key)
+            if not isinstance(result, dict):
+                frames = _sample_frames_ffmpeg(path, max_frames=8 if clip_dur > 15 else 6)
+                result = _describe_clip_visually(frames, clip_dur, api_key or "",
+                                                 sensory.get("audio_profile"), hints)
+                if result:
+                    cache.put("vision", key, result)
 
-        def _attach_sensory(res: Dict) -> Dict:
-            res["duration_sec"] = clip_dur
-            res["audio_energy"] = (audio_profile or {}).get("avg_energy")
-            res["motion"] = motion
-            res["face_ratio"] = face_ratio
-            res["vis_sig"] = vis_sig
-            return res
-
-        # PRIMARY: Gemini native video analysis (sees motion + audio, grounded
-        # timestamps). Skipped when vision_mode forces the GPT-4o path.
-        if google_api_key and vision_mode in ("auto", "gemini"):
-            result = _describe_clip_visually_gemini(
-                path, clip_dur, google_api_key, story, tone,
-                story_beats=story_beats,
-                audio_profile=audio_profile,
-                sensory=sensory_hints,
-            )
-            # Only fall back to GPT-4o if Gemini returned the default (failed)
-            if result != _VISUAL_DEFAULT:
-                return path, _attach_sensory(result)
-
-        # FALLBACK: GPT-4o frame sampling — more frames for longer clips
-        adaptive_frames = 10 if clip_dur > 15 else 6
-        frames_with_ts = _sample_frames_ffmpeg(path, max_frames=adaptive_frames)
-        result = _describe_clip_visually(
-            frames_with_ts, clip_dur, api_key or "", story, tone,
-            story_beats=story_beats,
-            audio_profile=audio_profile,
-            sensory=sensory_hints,
-        )
-        return path, _attach_sensory(result)
+        ok = result is not None
+        meta = _visual_default()
+        if result:
+            meta.update(result)
+        meta["segments"] = meta.get("moments") or []
+        for k in ("duration_sec", "audio_energy", "motion", "face_ratio", "face_center", "vis_sig"):
+            meta[k] = sensory.get(k)
+        return path, meta, ok
 
     results: Dict[str, Dict] = {}
     total = len(transcriptions)
     done = 0
-    failed_count = 0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
+    failed = 0
+    workers = max_workers or _vision_workers()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
         futures = {ex.submit(_analyse, t): t for t in transcriptions}
         for fut in concurrent.futures.as_completed(futures):
             try:
-                path, meta = fut.result()
-                # Count clips that fell back to defaults (AI analysis didn't run).
-                # (meta now carries duration_sec, so compare fields, not the whole dict.)
-                if meta.get("visual_score") == 0.5 and not meta.get("description"):
-                    failed_count += 1
-            except Exception as _thread_exc:
-                t = futures[fut]
-                path = t.get("path", "")
-                print(f"⚠️ [VISION] Thread failed for {os.path.basename(path)}: {repr(_thread_exc)}")
+                path, meta, ok = fut.result()
+                if not ok:
+                    failed += 1
+            except Exception as exc:
+                path = futures[fut].get("path", "")
+                print(f"⚠️ [VISION] Thread failed for {os.path.basename(path)}: {exc!r}")
                 meta = _visual_default()
-                failed_count += 1
+                failed += 1
             if path:
                 results[path] = meta
             done += 1
             if callable(progress_callback):
-                clip_name = os.path.basename(path) if path else f"clip {done}"
                 try:
-                    progress_callback(done, total, clip_name)
+                    progress_callback(done, total, os.path.basename(path) if path else f"clip {done}")
                 except Exception:
                     pass
-    return results, failed_count
+    return results, failed
+
+
+def _story_fit_pass(
+    story: str,
+    beats: List[str],
+    tone: str,
+    clips: List[Dict],   # [{id, description, tags, shot, emotion, speech, seconds, moments}]
+    api_key: Optional[str],
+    batch_size: int = 40,
+) -> Dict[int, Dict]:
+    """Judge every clip's story relevance and narrative role TOGETHER.
+
+    Scoring clips one at a time (the old per-clip vision prompt) gives
+    uncalibrated, clustered numbers; seeing the whole set lets the model
+    spread relevance across 0-1 and reserve "hook"/"payoff" for the clips
+    that truly are the best openers/closers. Returns {id: {relevance, role}}.
+    """
+    if not api_key or not clips:
+        return {}
+    from llm import chat_json
+    out: Dict[int, Dict] = {}
+    for b in range(0, len(clips), batch_size):
+        batch = clips[b:b + batch_size]
+        payload = {
+            "task": ("Rate how well each clip serves this story, relative to the other clips, "
+                     "and assign each a narrative role."),
+            "story": (story or "")[:1200],
+            "beats": beats[:8],
+            "tone": tone or "cinematic",
+            "clips": batch,
+            "rules": [
+                "relevance 0-1, comparative: use the full range — the best fits ~0.9+, unrelated ~0.1.",
+                "role: hook (strong opener), development, turn (pivot/reveal), payoff (emotional close), "
+                "broll (connective context). Only a few clips should be hook or payoff.",
+                "Judge from description, tags, speech and moments; speech that states the story matters most.",
+            ],
+            "format": {"clips": [{"id": "int", "relevance": "float", "role": "|".join(_ROLES)}]},
+        }
+        try:
+            parsed = chat_json(
+                [{"role": "system", "content": "You are a senior story editor. Output strict JSON only."},
+                 {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
+                api_key=api_key, purpose="plan", max_tokens=200 + 40 * len(batch),
+            )
+            for item in parsed.get("clips") or []:
+                try:
+                    cid = int(item.get("id"))
+                    rel = max(0.0, min(1.0, float(item.get("relevance"))))
+                except (TypeError, ValueError, AttributeError):
+                    continue
+                role = str(item.get("role") or "development").lower()
+                out[cid] = {"relevance": rel, "role": role if role in _ROLES else "development"}
+        except Exception as e:
+            print(f"⚠️ [STORY-FIT] batch failed: {e!r}")
+    return out
+
 
 
 # ---------------------------------------------------------------------------
@@ -1110,6 +1099,36 @@ _ARC_DESCRIPTIONS: Dict[str, str] = {
     "calm":        "peaceful establish → gentle journey → quiet reflection → serene close",
 }
 
+_TRANSITION_GUIDE: Dict[str, str] = {
+    "cut":         "hard cut — THE DEFAULT. Use for most cuts, especially on the beat or between related shots",
+    "crossfade":   "dissolve — time passing, memory, gentle emotional resolution. Use sparingly",
+    "fadein":      "rises from black — a new chapter or soft emotional reset. Rare",
+    "fadeout":     "settles to black — a pause before a new beat. Rare",
+    "zoom_in":     "punch-in energy — only for energetic/epic edits, at most once or twice",
+    "zoom_out":    "pull-back release after a climax — rare",
+    "slide_left":  "kinetic slide — energetic edits only, very sparingly",
+    "slide_right": "kinetic slide — energetic edits only, very sparingly",
+    "slide_up":    "kinetic slide — energetic edits only, very sparingly",
+    "slide_down":  "kinetic slide — energetic edits only, very sparingly",
+}
+
+_SEQ_KEY_RE = re.compile(r"^\s*(\d+)\s*(?:[.:m]\s*(\d+))?\s*$")
+
+
+def _parse_seq_key(item) -> Optional[Tuple[int, Optional[int]]]:
+    """'3' / 3 → (3, None); '3.1' / '3:1' / '3m1' → (3, 1)."""
+    if isinstance(item, bool):
+        return None
+    if isinstance(item, int):
+        return (item, None)
+    if isinstance(item, float) and item.is_integer():
+        return (int(item), None)
+    m = _SEQ_KEY_RE.match(str(item))
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)) if m.group(2) is not None else None)
+
+
 def _llm_arc_pass(
     story: str,
     transcriptions: List[Dict[str, str]],
@@ -1121,189 +1140,215 @@ def _llm_arc_pass(
     budget_sec: Optional[float] = None,
     rel_scores: Optional[np.ndarray] = None,
     avg_shot_len: Optional[float] = None,
+    music_profile: Optional[Dict] = None,
+    extras_out: Optional[Dict] = None,
 ) -> Optional[Tuple[List[int], Dict[int, float], Dict[int, str]]]:
-    """Single structured editorial pass (replaces the old rerank →
-    LLM-continuity-check → hook/payoff-pin chain, whose passes overwrote
-    each other).
+    """Single structured editorial pass.
 
-    GPT-4o receives every clip WITH its planned screen time and the duration
-    budget, assigns story-arc slots (hook → build → climax → resolution),
-    orders the sequence, may DROP weak clips, assigns each kept clip a
-    relative screen_time_weight — its own editorial judgment of how much
-    time a clip deserves given the whole set, rather than a fixed per-role
-    weight — and picks the transition effect for the cut INTO each clip
-    (it already reasons about emotional direction between neighbours, so
-    it's better placed than a weighted-random pool to decide whether that
-    cut should be a hard cut, a dissolve, or something kinetic).
-    Hook/payoff placement and shot-variety are constraints inside this one
-    prompt rather than blind post-swaps. Returns
-    (ordered indices, {clip_id: weight}, {clip_id: transition_into_this_clip}),
-    or None on failure (callers fall back to deterministic ordering +
-    pinning + fixed role/emotion weights + heuristic transition picking)."""
+    The model sees every candidate clip (with its distinct moments, planned
+    screen time, the duration budget and — when there is music — where the
+    soundtrack's drops fall), and returns:
+      order        sequence of clip ids, or "id.m" to use moment m of a clip
+                   as its own shot (moments of one clip may be placed apart)
+      dropped      clip ids removed
+      weights      relative screen time per kept clip / moment
+      transitions  effect for the cut INTO each item ("cut" by default)
+      slots        hook | build | climax | resolution per item
+
+    Returns (ordered clip ids, {clip_id: weight}, {clip_id: transition}) for
+    backwards compatibility; the moment-level sequence, per-item slots,
+    weights and transitions go into extras_out when provided. None on
+    failure (callers fall back to deterministic ordering).
+    """
     if not api_key or not candidate_indices:
         return None
 
     try:
-        from openai import OpenAI
+        from llm import chat_json
         from transition import list_available_transitions
 
-        client = OpenAI(api_key=api_key)
         tone_label = (tone or "cinematic").strip().lower()
         arc_desc = _ARC_DESCRIPTIONS.get(tone_label, "hook → development → emotional peak → payoff")
         transition_vocab = list_available_transitions()
-        transition_guide = {
-            "crossfade":   "neutral dissolve — always safe, use when nothing else fits",
-            "fadein":      "rises from black — soft opens, new chapter, gentle emotional beat",
-            "fadeout":     "settles to black — soft closes, resolution, a breath before the next beat",
-            "zoom_in":     "pushes in — arriving energy, building excitement, tightening focus",
-            "zoom_out":    "pulls back — release after a climax, revealing scale, resolution",
-            "slide_left":  "kinetic, directional — momentum, forward progress",
-            "slide_right": "kinetic, directional — momentum, a turn or reversal",
-            "slide_up":    "kinetic, rising — energy building, excitement",
-            "slide_down":  "kinetic, falling — grounding, settling down",
-        }
+        guide = {k: v for k, v in _TRANSITION_GUIDE.items() if k in transition_vocab}
 
-        # How many clips a 60s-target Energetic edit actually needs is very
-        # different from a 60s-target Calm one (2.6s vs 4.8s average shot).
-        # A flat "keep at least N" floor ignores that entirely, so a model
-        # that judges most candidates "weak" can prune all the way down to a
-        # tiny handful — leaving editor.py to stretch each survivor across
-        # many seconds of screen time, which reads as "barely any cutting."
         _min_keep_floor = min(
             len(candidate_indices),
             max(4, math.ceil(budget_sec / avg_shot_len)) if (budget_sec and avg_shot_len) else 4,
         )
 
         clip_lines = []
+        moment_counts: Dict[int, int] = {}
         for idx in candidate_indices:
             t = transcriptions[idx]
             path = t.get("path", "")
             vm = (visual_meta or {}).get(path, {})
             text = re.sub(r"\s+", " ", str(t.get("text", "") or "").strip())
-            clip_lines.append({
+            line = {
                 "id": idx,
                 "role": vm.get("narrative_role") or "development",
                 "shot": vm.get("shot_type") or "unknown",
                 "emotion": vm.get("emotion") or "neutral",
                 "quality": round(float(vm.get("visual_quality") or vm.get("visual_score") or 0.5), 2),
+                "relevance": round(float(vm.get("story_relevance") or 0.5), 2),
                 "motion": round(float(vm.get("motion") or 0.0), 2),
                 "seconds": round(float(costs[idx]), 1) if costs is not None else None,
                 "peak_sec": vm.get("emotional_peak_sec"),
-                "desc": (vm.get("description") or "")[:80],
-                "speech": text[:100],
-            })
+                "desc": (vm.get("description") or "")[:300],
+                "tags": (vm.get("tags") or [])[:8],
+                "speech": text[:300],
+            }
+            moments = vm.get("moments") or vm.get("segments") or []
+            if len(moments) >= 2:
+                moment_counts[idx] = len(moments)
+                line["moments"] = [
+                    {"m": mi, "start": m.get("start_sec"), "end": m.get("end_sec"),
+                     "shot": m.get("shot_type"), "emotion": m.get("emotion"),
+                     "score": round(float(m.get("visual_score") or 0.5), 2),
+                     "desc": (m.get("description") or "")[:140]}
+                    for mi, m in enumerate(moments)
+                ]
+            clip_lines.append(line)
+
+        rules = [
+            "OPEN with the strongest hook: action, striking visual, or emotional grab — never static/generic.",
+            "Assign every kept item an arc slot: hook | build | climax | resolution.",
+            "CLOSE with resolution/payoff — emotional close-up or wide establishing shot.",
+            "Never place the same shot type back-to-back when another order exists.",
+            "Avoid jarring cuts: no close_up ↔ extreme_wide jumps; move emotion gradually.",
+            "Clips with 'moments' contain several distinct shots. To use a moment as its own shot, put "
+            "\"<id>.<m>\" in order (e.g. \"7.1\"). Use only the best moments; moments of the same clip "
+            "should usually NOT sit next to each other. A plain id uses the clip's single best window.",
+            f"Each clip's 'seconds' is its planned screen time. If the kept items' summed seconds exceed "
+            f"duration_budget_sec, DROP the weakest (low quality/relevance, redundant scenes) — but keep "
+            f"at least {_min_keep_floor} clips so no single clip has to run far past its planned seconds.",
+            "For every KEPT item, assign a screen_time_weight (0.4-2.0): how much more or less time it "
+            "deserves relative to an average item in THIS edit. Climax/payoff usually 1.4-2.0; "
+            "connective b-roll 0.4-0.7.",
+            "For every kept item EXCEPT the first, pick the transition INTO it from transition_vocab. "
+            "Professional short-form is mostly hard cuts: use \"cut\" for at least 70% of transitions; "
+            "dissolves only for time passing or emotional resolution; kinetic effects only in energetic/"
+            "epic edits and at most once or twice.",
+        ]
+        if music_profile and (music_profile.get("drops_sec") or music_profile.get("peak_energy_sec") is not None):
+            rules.append(
+                "MUSIC: 'music.drops_sec' are edit-timeline seconds where the soundtrack's energy jumps "
+                "(peak_energy_sec is its loudest point). Place the CLIMAX item so it STARTS on the first "
+                "major drop (or the peak if there are no drops): the summed 'seconds' of the items before "
+                "it should be close to that time. Match calmer items to low-energy stretches "
+                "(music.energy_by_10pct gives energy per tenth of the edit)."
+            )
+        else:
+            rules.append("Place the climax (highest emotion/motion) about 60-75% of the way through.")
 
         payload = {
-            "task": (
-                "You are the lead editor assembling a short-form video. "
-                "Arrange these clips into a story arc; drop weak clips if needed."
-            ),
+            "task": ("You are the lead editor assembling a short-form video. "
+                     "Arrange these clips into a story arc; drop weak clips if needed."),
             "tone": tone_label,
-            "story": (story or "")[:300],
+            "story": (story or "")[:1200],
             "arc": arc_desc,
             "duration_budget_sec": round(float(budget_sec), 1) if budget_sec else None,
+            "music": music_profile or None,
             "clips": clip_lines,
-            "rules": [
-                "OPEN with the strongest hook: action, striking visual, or emotional grab — never static/generic.",
-                "Assign every kept clip an arc slot: hook | build | climax | resolution.",
-                "Place the climax (highest emotion/motion) about 60-75% of the way through the sequence.",
-                "CLOSE with resolution/payoff — emotional close-up or wide establishing shot.",
-                "Never place the same shot type back-to-back when another order exists.",
-                "Avoid jarring cuts: no close_up ↔ extreme_wide jumps; move emotion gradually.",
-                f"Each clip's 'seconds' is its planned screen time. If the kept clips' summed seconds exceed "
-                f"duration_budget_sec, DROP the weakest (low quality, redundant scenes) — but keep at least "
-                f"{_min_keep_floor} clips. That floor is deliberately set so the remaining clips can fill "
-                f"duration_budget_sec without any single clip needing to run far longer than its planned "
-                f"'seconds' — don't drop below it even if several clips seem weak or similar.",
-                "For every KEPT clip, also assign a screen_time_weight (0.4-2.0): how much MORE or LESS time it "
-                "deserves relative to an average clip, given this specific story and the other clips in this set. "
-                "The climax/payoff moment usually deserves the most (1.4-2.0); pure connective b-roll the least "
-                "(0.4-0.7). Base this on what actually matters for THIS edit, not a fixed rule per role.",
-                "For every KEPT clip EXCEPT the first, also pick the transition used for the cut INTO it, from "
-                "transition_vocab, based on the emotional/energy change from the PRECEDING clip in your final "
-                "order to this one, and the tone. Don't use the same transition on two consecutive cuts unless "
-                "nothing else fits.",
-            ],
-            "transition_vocab": transition_guide,
+            "rules": rules,
+            "transition_vocab": guide,
             "format": {
-                "order": ["kept clip ids in final sequence"],
+                "order": ["clip ids or \"id.m\" moment refs in final sequence"],
                 "dropped": ["removed clip ids"],
-                "weights": {"clip id (as string)": "screen_time_weight float"},
-                "transitions": {"clip id (as string), omit the first clip in order": "transition name from transition_vocab"},
+                "weights": {"id or id.m (string)": "screen_time_weight float"},
+                "transitions": {"id or id.m (string), omit the first item": "transition name"},
+                "slots": {"id or id.m (string)": "hook|build|climax|resolution"},
             },
         }
-
-        _budget_label = (f"{payload['duration_budget_sec']}s"
-                         if payload["duration_budget_sec"] else "none")
+        n_items = len(candidate_indices) + sum(moment_counts.values())
+        max_tokens = min(8000, 500 + 70 * n_items)
+        _budget_label = f"{payload['duration_budget_sec']}s" if payload["duration_budget_sec"] else "none"
         print(f"[ARC] Structured arc pass on {len(candidate_indices)} clips "
-              f"(tone={tone_label}, budget={_budget_label})")
+              f"({sum(moment_counts.values())} moments, tone={tone_label}, budget={_budget_label}, "
+              f"music={'yes' if music_profile else 'no'})")
 
-        response = client.chat.completions.create(
-            model="gpt-4o",
-            temperature=0.0,
-            messages=[
-                {"role": "system", "content": "You are a professional video editor. Output strict JSON only."},
-                {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
-            ],
-            max_tokens=750,
-            response_format={"type": "json_object"},
+        parsed = chat_json(
+            [{"role": "system", "content": "You are a professional video editor. Output strict JSON only."},
+             {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
+            api_key=api_key, purpose="arc", max_tokens=max_tokens,
         )
-
-        parsed = json.loads(response.choices[0].message.content or "{}")
-        raw_order = parsed.get("order", []) if isinstance(parsed, dict) else []
-        raw_dropped = parsed.get("dropped", []) if isinstance(parsed, dict) else []
-        raw_weights = parsed.get("weights", {}) if isinstance(parsed, dict) else {}
-        raw_transitions = parsed.get("transitions", {}) if isinstance(parsed, dict) else {}
+        raw_order = parsed.get("order", []) or []
+        raw_dropped = parsed.get("dropped", []) or []
+        raw_weights = parsed.get("weights", {}) or {}
+        raw_transitions = parsed.get("transitions", {}) or {}
+        raw_slots = parsed.get("slots", {}) or {}
 
         allowed = set(candidate_indices)
+
+        def _valid_key(k) -> Optional[Tuple[int, Optional[int]]]:
+            pk = _parse_seq_key(k)
+            if not pk or pk[0] not in allowed:
+                return None
+            if pk[1] is not None and not (0 <= pk[1] < moment_counts.get(pk[0], 0)):
+                return None
+            return pk
+
         weights: Dict[int, float] = {}
+        item_weights: Dict[Tuple[int, Optional[int]], float] = {}
         if isinstance(raw_weights, dict):
             for k, v in raw_weights.items():
+                pk = _valid_key(k)
                 try:
-                    cid, w = int(k), float(v)
+                    w = float(v)
                 except (TypeError, ValueError):
                     continue
-                if cid in allowed and w > 0:
-                    weights[cid] = max(0.2, min(2.5, w))
+                if pk is None or w <= 0:
+                    continue
+                w = max(0.2, min(2.5, w))
+                item_weights[pk] = w
+                if pk[1] is None:
+                    weights[pk[0]] = w
         transitions: Dict[int, str] = {}
+        item_transitions: Dict[Tuple[int, Optional[int]], str] = {}
         if isinstance(raw_transitions, dict):
             for k, v in raw_transitions.items():
-                try:
-                    cid = int(k)
-                except (TypeError, ValueError):
-                    continue
+                pk = _valid_key(k)
                 ttype = str(v or "").strip().lower()
-                if cid in allowed and ttype in transition_vocab:
-                    transitions[cid] = ttype
+                if pk is None or ttype not in transition_vocab:
+                    continue
+                item_transitions[pk] = ttype
+                if pk[1] is None:
+                    transitions[pk[0]] = ttype
+        item_slots: Dict[Tuple[int, Optional[int]], str] = {}
+        if isinstance(raw_slots, dict):
+            for k, v in raw_slots.items():
+                pk = _valid_key(k)
+                slot = str(v or "").strip().lower()
+                if pk is not None and slot in ("hook", "build", "climax", "resolution"):
+                    item_slots[pk] = slot
+
         dropped: set = set()
         for item in raw_dropped:
-            try:
-                d = int(item)
-            except Exception:
+            pk = _parse_seq_key(item)
+            if pk and pk[0] in allowed:
+                dropped.add(pk[0])
+
+        sequence: List[Tuple[int, Optional[int]]] = []
+        for item in raw_order:
+            pk = _valid_key(item)
+            if pk is None or pk[0] in dropped or pk in sequence:
                 continue
-            if d in allowed:
-                dropped.add(d)
+            sequence.append(pk)
+        with_moments = {c for c, m in sequence if m is not None}
+        sequence = [(c, m) for c, m in sequence if m is not None or c not in with_moments]
 
         seen: set = set()
         cleaned: List[int] = []
-        for item in raw_order:
-            try:
-                cid = int(item)
-            except Exception:
-                continue
-            if cid in allowed and cid not in seen and cid not in dropped:
-                seen.add(cid)
-                cleaned.append(cid)
+        for c, _m in sequence:
+            if c not in seen:
+                seen.add(c)
+                cleaned.append(c)
 
-        # Clips the LLM neither kept nor dropped: keep them (never lose clips silently)
-        for idx in candidate_indices:
+        for idx in candidate_indices:  # neither kept nor dropped → keep
             if idx not in seen and idx not in dropped:
                 cleaned.append(idx)
                 seen.add(idx)
 
-        # Don't let the LLM gut the edit below a usable minimum — but respect
-        # its explicit drops: only resurrect dropped clips when the sequence
-        # would otherwise fall under the budget-aware floor computed above.
         min_keep = _min_keep_floor
         if len(cleaned) < min_keep:
             for idx in candidate_indices:
@@ -1313,8 +1358,6 @@ def _llm_arc_pass(
                 if len(cleaned) >= min_keep:
                     break
 
-        # Budget backstop: if the LLM kept too much, trim the weakest middle
-        # clips (opener and closer are protected).
         if costs is not None and budget_sec:
             def _rel(i: int) -> float:
                 return float(rel_scores[i]) if rel_scores is not None else 0.0
@@ -1330,48 +1373,70 @@ def _llm_arc_pass(
         if dropped:
             print(f"[ARC] Dropped {len(dropped)} clip(s) to fit budget/arc: {sorted(dropped)}")
 
+        kept = set(cleaned)
+        sequence = [(c, m) for c, m in sequence if c in kept]
+        in_seq = {c for c, _ in sequence}
+        sequence += [(c, None) for c in cleaned if c not in in_seq]
+        # Keep the clip-level order consistent with the moment-level sequence.
+        order_from_seq: List[int] = []
+        for c, _ in sequence:
+            if c not in order_from_seq:
+                order_from_seq.append(c)
+        cleaned = order_from_seq
+
+        if extras_out is not None:
+            extras_out["sequence"] = sequence
+            extras_out["item_weights"] = item_weights
+            extras_out["item_transitions"] = item_transitions
+            extras_out["item_slots"] = item_slots
+
         return (cleaned, weights, transitions) if cleaned else None
     except Exception as _e:
         print(f"⚠️ [ARC] Structured arc pass failed: {repr(_e)}")
         return None
 
 
-def _llm_story_plan(story: str, api_key: Optional[str], tone: Optional[str] = None) -> Optional[List[str]]:
+def _fallback_title(story: str) -> str:
+    first = re.split(r"[\n.!?]", (story or "").strip())[0]
+    words = first.split()[:5]
+    return " ".join(words).upper() if words else "KEEMOGRAPHY PRESENTS"
+
+
+def _llm_story_plan(story: str, api_key: Optional[str], tone: Optional[str] = None,
+                    out: Optional[Dict] = None) -> Optional[List[str]]:
+    """3-6 narrative beats for the story, plus (into out["title"]) a short
+    title for the opening card."""
+    if out is not None:
+        out.setdefault("title", _fallback_title(story))
     if not api_key:
         return None
     try:
-        from openai import OpenAI
-        client = OpenAI(api_key=api_key)
+        from llm import chat_json
         payload = {
-            "task": "Create a concise edit blueprint.",
+            "task": "Create a concise edit blueprint and a title card.",
             "instructions": [
                 "Return strict JSON only.",
-                "Provide 3 to 6 beats in narrative order.",
-                "Each beat should be a short phrase, max 10 words.",
+                "Provide 3 to 6 beats in narrative order, each a short phrase (max 10 words).",
+                "title: 2-5 evocative words for an opening title card — no quotes, no emoji.",
             ],
             "tone": (tone or "cinematic"),
             "story": story,
-            "format": {"beats": ["hook", "development", "turn", "payoff"]},
+            "format": {"beats": ["hook", "development", "turn", "payoff"], "title": "string"},
         }
-        response = client.chat.completions.create(
-            model="gpt-4o",
-            temperature=0.1,
-            messages=[
-                {"role": "system", "content": "You are a senior narrative video editor. Output strict JSON only."},
-                {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
-            ],
-            max_tokens=300,
-            response_format={"type": "json_object"},
+        parsed = chat_json(
+            [{"role": "system", "content": "You are a senior narrative video editor. Output strict JSON only."},
+             {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
+            api_key=api_key, purpose="plan", max_tokens=300, temperature=0.1,
         )
-        content = (response.choices[0].message.content or "").strip()
-        parsed = json.loads(content)
-        beats = parsed.get("beats", []) if isinstance(parsed, dict) else []
+        title = str(parsed.get("title") or "").strip().strip('"')
+        if out is not None and title:
+            out["title"] = title[:48]
+        beats = parsed.get("beats", [])
         clean = [str(b).strip() for b in beats if str(b).strip()]
-        if 3 <= len(clean) <= 8:
-            return clean
         return clean[:8] if clean else None
     except Exception:
         return None
+
 
 
 def _pin_hook_and_payoff(result: List[Dict]) -> List[Dict]:
@@ -1467,6 +1532,43 @@ def _reduce_adjacent_similarity(
     return result
 
 
+_SHOT_BANDS = {
+    "energetic":   (1.8, 2.6, 4.5),
+    "epic":        (2.2, 3.2, 5.5),
+    "cinematic":   (2.5, 3.8, 6.5),
+    "sentimental": (3.0, 4.2, 7.5),
+    "calm":        (3.5, 4.8, 9.0),
+}
+
+
+def shot_band(tone: Optional[str]) -> Tuple[float, float, float]:
+    """Per-tone (min, average, max) planned shot length in seconds."""
+    return _SHOT_BANDS.get((tone or "").strip().lower(), _SHOT_BANDS["cinematic"])
+
+
+def _top_moments(moments: List[Dict], k: int = 2) -> List[Dict]:
+    """Best k moments by visual score, returned in timeline order."""
+    best = sorted(moments or [], key=lambda m: float(m.get("visual_score") or 0.0), reverse=True)[:k]
+    return sorted(best, key=lambda m: float(m.get("start_sec") or 0.0))
+
+
+def planned_cost(d: Dict, tone: Optional[str]) -> float:
+    """Planned screen time (sec) an entry/clip dict contributes to the edit."""
+    mn, avg, mx = shot_band(tone)
+    segs = d.get("segments") or []
+    if len(segs) >= 2:
+        return sum(max(mn, min(mx, float(s.get("end_sec", 0.0)) - float(s.get("start_sec", 0.0))))
+                   for s in _top_moments(segs))
+    ts, te = d.get("trim_start_sec"), d.get("trim_end_sec")
+    if ts is not None and te is not None and float(te) > float(ts):
+        usable = float(te) - float(ts)
+    else:
+        usable = float(d.get("duration_sec") or 0.0)
+    if usable <= 0.0:
+        usable = avg
+    return max(mn, min(mx, usable))
+
+
 def score_clips_with_story(
     transcriptions: List[Dict[str, str]],
     story: str,
@@ -1477,170 +1579,137 @@ def score_clips_with_story(
     openai_api_key: Optional[str] = None,
     progress_callback: Optional[callable] = None,  # (done, total, clip_name)
     vision_mode: str = "auto",  # "auto" | "gemini" | "gpt4o" — forced by A/B compare
+    music_profile: Optional[Dict] = None,      # music.music_structure(...) of the soundtrack
+    analysis_out: Optional[Dict] = None,       # filled with pool/title/beats for the storyboard
+    transcribe_with_gemini: bool = False,      # take transcripts from the Gemini analysis
 ) -> List[Dict]:
     """
-    Returns clips ranked by hybrid visual + semantic + lexical relevance,
-    with narrative beat assignment.
-    Each item in the returned list is a dict:
-      {path, narrative_role, shot_type, emotion, visual_score}
-    so _normalize_to_paths() in app.py still works unchanged.
+    Rank, select and sequence clips for the story.
+
+    Returns the edit as an ordered list of timeline ENTRIES. An entry is a
+    clip (its best window) or one moment of a clip; the same path can appear
+    more than once when the arc pass uses several moments of one clip. Each
+    entry carries path, trim window, narrative/shot/emotion metadata, the arc
+    pass's weight/transition/slot, speech timestamps (for speech-safe cuts and
+    J/L-cuts), the face centre (for reframing) and the feature vector used for
+    feedback learning.
     """
+    import feedback
+
+    out = analysis_out if analysis_out is not None else {}
     api_key = _get_api_key(openai_api_key)
+    out["title"] = _fallback_title(story)
     if not api_key:
         print("⚠️ [SCORE] No API key — skipping all AI analysis, using defaults for all clips")
-        return [{"path": t["path"], "narrative_role": "development",
-                 "shot_type": "unknown", "emotion": "neutral", "visual_score": 0.5}
-                for t in transcriptions if t.get("path")]
-
-    texts = [str(t.get("text", "") or "") for t in transcriptions]
+        res = [{"path": t["path"], "narrative_role": "development",
+                "shot_type": "unknown", "emotion": "neutral", "visual_score": 0.5,
+                "speech": {"segments": t.get("segments") or [], "words": t.get("words") or []}}
+               for t in transcriptions if t.get("path")]
+        out["pool"] = [dict(r, clip_index=i) for i, r in enumerate(res)]
+        return res
 
     story_text = str(story or "").strip() or " "
 
-    # ── Step 1: story plan first so visual analysis can align to beats ────
-    # We run planning synchronously — it's fast (gpt-4o-mini) and short.
-    # The beats go into every per-clip GPT-4o prompt as context so the model
-    # knows which narrative moment each clip should serve.
-    _llm_plan = _llm_story_plan(story_text, api_key, tone)
+    # ── Step 1: story beats + title card ─────────────────────────────────
+    _plan_out: Dict = {}
+    _llm_plan = _llm_story_plan(story_text, api_key, tone, out=_plan_out)
     if not _llm_plan:
         print("⚠️ [SCORE] LLM story plan failed — using punctuation split as fallback")
     story_segments = _llm_plan or _split_story_into_segments(story_text)
+    out["title"] = _plan_out.get("title") or out["title"]
+    out["beats"] = story_segments
 
-    # ── Step 2: visual analysis with story beats as context ───────────────
+    # ── Step 2: story-agnostic vision + sensory analysis (cached) ────────
     visual_meta: Dict[str, Dict]
     visual_meta, _failed_clips = _score_clips_visually(
-        transcriptions, story_text, tone or "", api_key,
-        story_beats=story_segments,
+        transcriptions, api_key,
         progress_callback=progress_callback,
         vision_mode=vision_mode,
+        with_speech=transcribe_with_gemini,
     )
     if _failed_clips > 0:
-        print(f"⚠️ [SCORE] {_failed_clips}/{len(transcriptions)} clip(s) fell back to default metadata (AI analysis unavailable)")
+        print(f"⚠️ [SCORE] {_failed_clips}/{len(transcriptions)} clip(s) fell back to default metadata")
 
-    # ── Normalize visual_score across batch ───────────────────────────────
-    # GPT-4o scores cluster in 0.6-0.85; normalizing to [0.15, 0.95] gives
-    # the allocation engine 5× more differentiation between clips.
-    _vs_values = [
-        float(visual_meta.get(t.get("path", ""), {}).get("visual_score", 0.5))
-        for t in transcriptions
-    ]
+    if transcribe_with_gemini:
+        for t in transcriptions:
+            vm = visual_meta.get(t.get("path", ""), {})
+            segs = vm.get("speech_segments") or []
+            if segs and not (t.get("text") or "").strip():
+                t["text"] = " ".join(s["text"] for s in segs if s.get("text"))
+                t["segments"] = segs
+                t["words"] = []
+
+    texts = [str(t.get("text", "") or "") for t in transcriptions]
+    n = len(transcriptions)
+
+    def _vm(i: int) -> Dict:
+        return visual_meta.get(transcriptions[i].get("path", ""), {})
+
+    # ── Step 3: story fit — every clip judged against the others ─────────
+    fit_clips = []
+    for i in range(n):
+        vm = _vm(i)
+        fit_clips.append({
+            "id": i,
+            "description": (vm.get("description") or "")[:300],
+            "tags": (vm.get("tags") or [])[:8],
+            "shot": vm.get("shot_type") or "unknown",
+            "emotion": vm.get("emotion") or "neutral",
+            "speech": re.sub(r"\s+", " ", texts[i]).strip()[:300],
+            "seconds": round(float(vm.get("duration_sec") or 0.0), 1),
+            "moments": [(m.get("description") or "")[:100] for m in (vm.get("moments") or [])],
+        })
+    fit = _story_fit_pass(story_text, story_segments, tone or "", fit_clips, api_key)
+    if not fit:
+        print("⚠️ [SCORE] Story-fit pass unavailable — relevance falls back to embeddings")
+    for i in range(n):
+        vm = _vm(i)
+        if not vm:
+            continue
+        f = fit.get(i)
+        vm["story_relevance"] = float(f["relevance"]) if f else 0.5
+        vm["narrative_role"] = f["role"] if f else (vm.get("narrative_role") or "development")
+        vq = float(vm.get("visual_quality") or 0.5)
+        vm["visual_score"] = round(0.40 * vq + 0.60 * vm["story_relevance"], 4)
+
+    # Spread visual_score across the batch so the allocator can tell clips apart.
+    _vs_values = [float(_vm(i).get("visual_score", 0.5)) for i in range(n)] or [0.5]
     _vs_min, _vs_max = min(_vs_values), max(_vs_values)
     if _vs_max - _vs_min > 0.05:
-        for t in transcriptions:
-            p = t.get("path", "")
-            if p in visual_meta:
-                raw_vs = float(visual_meta[p].get("visual_score", 0.5))
-                normalized = 0.15 + 0.80 * (raw_vs - _vs_min) / (_vs_max - _vs_min)
-                visual_meta[p]["visual_score"] = round(normalized, 4)
+        for i in range(n):
+            vm = _vm(i)
+            if vm:
+                raw_vs = float(vm.get("visual_score", 0.5))
+                vm["visual_score"] = round(0.15 + 0.80 * (raw_vs - _vs_min) / (_vs_max - _vs_min), 4)
 
     story_keywords = _auto_keywords(story_text)
+    pri = set(priority_keywords or [])
+    exc = set(exclude_keywords or [])
 
-    pri = set((priority_keywords or []))
-    exc = set((exclude_keywords or []))
-
+    # Text used for matching = speech + what the camera sees, so silent b-roll
+    # can still match the story semantically and lexically.
+    match_texts = [
+        " ".join([texts[i], _vm(i).get("description") or "", " ".join(_vm(i).get("tags") or [])]).strip()
+        for i in range(n)
+    ]
     qualities = np.array([_text_quality(text) for text in texts], dtype=np.float32)
-    # A clip is valid if it has decent text quality OR strong visual relevance
     valid_idx = [
         i for i, q in enumerate(qualities)
-        if q >= 0.12
-        or visual_meta.get(transcriptions[i].get("path", ""), {}).get("visual_score", 0.0) >= 0.40
-    ]
-    if not valid_idx:
-        valid_idx = list(range(len(texts)))
+        if q >= 0.12 or _vm(i).get("visual_score", 0.0) >= 0.40
+    ] or list(range(n))
 
-    clip_vecs = _safe_embed_texts(texts, api_key)
+    clip_vecs = _safe_embed_texts(match_texts, api_key)
     segment_vecs = _safe_embed_texts(story_segments, api_key)
 
-    tone_key = (tone or "").strip().lower()
-    # Per-tone shot-length band (min, mid, max) seconds. mid is the fallback
-    # estimate when a clip's real duration is unknown; min/max clamp how much
-    # planned screen time any single clip contributes to the duration budget.
-    _SHOT_BANDS = {
-        "energetic":   (1.8, 2.6, 4.5),
-        "epic":        (2.2, 3.2, 5.5),
-        "cinematic":   (2.5, 3.8, 6.5),
-        "sentimental": (3.0, 4.2, 7.5),
-        "calm":        (3.5, 4.8, 9.0),
-    }
-    _min_shot, avg_shot_len, _max_shot = _SHOT_BANDS.get(tone_key, _SHOT_BANDS["cinematic"])
+    _min_shot, avg_shot_len, _max_shot = shot_band(tone)
     desired_duration = float(target_duration_sec) if target_duration_sec else 45.0
-    # Selection is a duration budget, not a clip count. The render allocator
-    # trims down but never pads up, so plan ~15% MORE screen time than the
-    # target — transition overlap alone consumes ~0.3s per cut, and headroom
-    # lets the allocator drop or shorten weak clips while still landing on
-    # target.
+    # Plan ~15% more screen time than the target: transitions overlap and the
+    # allocator trims down, never pads up.
     planning_budget = desired_duration * 1.15
+    _costs = [planned_cost(_vm(i) or {}, tone) for i in range(n)]
 
-    def _planned_cost(i: int) -> float:
-        """Planned screen time clip i contributes to the edit (seconds)."""
-        vm = visual_meta.get(transcriptions[i].get("path", ""), {})
-        dur = float(vm.get("duration_sec") or 0.0)
-        segs = vm.get("segments") or []
-        if len(segs) >= 2:
-            # Multi-window clips become independent timeline entries downstream
-            total = 0.0
-            for s in segs:
-                w = float(s.get("end_sec", 0.0)) - float(s.get("start_sec", 0.0))
-                total += max(_min_shot, min(_max_shot, w))
-            return total
-        ts, te = vm.get("trim_start_sec"), vm.get("trim_end_sec")
-        usable = (
-            float(te) - float(ts)
-            if (ts is not None and te is not None and float(te) > float(ts))
-            else dur
-        )
-        if usable <= 0.0:
-            usable = avg_shot_len
-        return max(_min_shot, min(_max_shot, usable))
-
-    _costs = [_planned_cost(i) for i in range(len(transcriptions))]
-
-    if clip_vecs is None or segment_vecs is None:
-        print("⚠️ [SCORE] Embeddings unavailable — falling back to visual score + keyword matching (no semantic story matching)")
-        # No embeddings: use visual score + lexical as fallback.
-        # Selection is still budget-driven: take ranked clips until their
-        # planned screen time fills the duration budget.
-        ranked = sorted(
-            range(len(texts)),
-            key=lambda i: (
-                visual_meta.get(transcriptions[i].get("path",""), {}).get("visual_score", 0.5)
-                + _lexical_overlap(texts[i], story_keywords)
-                + 0.15 * float(qualities[i])
-            ),
-            reverse=True,
-        )
-        picked: List[int] = []
-        _spent = 0.0
-        _min_n = min(4, len(ranked))
-        for i in ranked:
-            if _spent >= planning_budget and len(picked) >= _min_n:
-                break
-            picked.append(i)
-            _spent += _costs[i]
-        return [
-            {
-                "path": transcriptions[i]["path"],
-                **visual_meta.get(transcriptions[i].get("path", ""), _VISUAL_DEFAULT),
-            }
-            for i in picked
-            if transcriptions[i].get("path")
-        ]
-
-    seg_sims = np.zeros((len(texts), len(story_segments)), dtype=np.float32)
-    for i in range(len(texts)):
-        for j in range(len(story_segments)):
-            seg_sims[i, j] = _cosine_sim(clip_vecs[i], segment_vecs[j])
-
-    semantic_max = seg_sims.max(axis=1)
-    semantic_mean = seg_sims.mean(axis=1)
-
-    rel_scores = np.zeros(len(texts), dtype=np.float32)
-    best_segment = seg_sims.argmax(axis=1)
-
-    # ── Sensory signal normalization ──────────────────────────────────────
-    # motion / audio_energy live on arbitrary scales; min-max normalize across
-    # the batch so they contribute comparably. Unknown values sit at neutral.
     def _norm_signal(key: str) -> List[float]:
-        vals = [visual_meta.get(t.get("path", ""), {}).get(key) for t in transcriptions]
+        vals = [_vm(i).get(key) for i in range(n)]
         known = [float(v) for v in vals if v is not None]
         if len(known) < 2 or (max(known) - min(known)) < 1e-6:
             return [0.5] * len(vals)
@@ -1650,98 +1719,108 @@ def score_clips_with_story(
     _motion_n = _norm_signal("motion")
     _audio_n = _norm_signal("audio_energy")
 
-    for i, t in enumerate(transcriptions):
-        path_i = t.get("path", "")
-        text_lower = (t.get("text", "") or "").lower()
-        has_transcript = len(text_lower.strip()) > 20
-        lexical = _lexical_overlap(text_lower, story_keywords)
-        pri_bonus = sum(1.0 for k in pri if k.lower() in text_lower) * 0.08
-        exc_penalty = sum(1.0 for k in exc if k.lower() in text_lower) * 0.12
-        quality_penalty = (1.0 - float(qualities[i])) * 0.15
-        vm_i = visual_meta.get(path_i, {})
-        # Quality and relevance as separate terms — the old blended visual_score
-        # double-counted story relevance on top of the embedding similarity.
-        vq = float(vm_i.get("visual_quality") or vm_i.get("visual_score") or 0.5)
-        sr = float(vm_i.get("story_relevance") or vm_i.get("visual_score") or 0.5)
-        face = float(vm_i.get("face_ratio") or 0.0)
+    if clip_vecs is not None and segment_vecs is not None:
+        seg_sims = np.zeros((n, len(story_segments)), dtype=np.float32)
+        for i in range(n):
+            for j in range(len(story_segments)):
+                seg_sims[i, j] = _cosine_sim(clip_vecs[i], segment_vecs[j])
+    else:
+        print("⚠️ [SCORE] Embeddings unavailable — no semantic story matching")
+        seg_sims = np.zeros((n, max(1, len(story_segments))), dtype=np.float32)
+    semantic_max = seg_sims.max(axis=1)
+    semantic_mean = seg_sims.mean(axis=1)
+    best_segment = seg_sims.argmax(axis=1)
 
+    features: List[Dict] = []
+    rel_scores = np.zeros(n, dtype=np.float32)
+    for i, t in enumerate(transcriptions):
+        vm_i = _vm(i)
+        speech_lower = texts[i].lower()
+        match_lower = match_texts[i].lower()
+        has_transcript = len(speech_lower.strip()) > 20
+        lexical = _lexical_overlap(match_lower, story_keywords)
+        pri_bonus = sum(1.0 for k in pri if k.lower() in match_lower) * 0.08
+        exc_penalty = sum(1.0 for k in exc if k.lower() in match_lower) * 0.12
+        vq = float(vm_i.get("visual_quality") or 0.5)
+        sr = float(vm_i.get("story_relevance") or 0.5)
+        face = float(vm_i.get("face_ratio") or 0.0)
+        features.append({
+            "semantic_max": round(float(semantic_max[i]), 4),
+            "semantic_mean": round(float(semantic_mean[i]), 4),
+            "lexical": round(float(lexical), 4),
+            "story_relevance": round(sr, 4),
+            "visual_quality": round(vq, 4),
+            "motion": round(float(_motion_n[i]), 4),
+            "audio": round(float(_audio_n[i]), 4),
+            "face": round(face, 4),
+            "text_quality": round(float(qualities[i]), 4),
+            "has_transcript": 1.0 if has_transcript else 0.0,
+        })
         if has_transcript:
-            # Hybrid: semantic + vision + lexical + sensory
             rel_scores[i] = (
                 0.30 * float(semantic_max[i])
                 + 0.08 * float(semantic_mean[i])
                 + 0.10 * float(lexical)
-                + 0.16 * sr                    # vision's read on story fit
-                + 0.14 * vq                    # pure aesthetics
-                + 0.09 * float(_motion_n[i])   # visual energy
-                + 0.05 * float(_audio_n[i])    # clip's own audio energy
-                + 0.08 * face                  # human interest
-                + pri_bonus
-                - exc_penalty
-                - quality_penalty
+                + 0.16 * sr
+                + 0.14 * vq
+                + 0.09 * float(_motion_n[i])
+                + 0.05 * float(_audio_n[i])
+                + 0.08 * face
+                + pri_bonus - exc_penalty
+                - (1.0 - float(qualities[i])) * 0.15
             )
         else:
-            # No transcript (b-roll, music video): sensory + vision carry it
             rel_scores[i] = (
-                0.28 * vq
-                + 0.24 * sr
-                + 0.20 * float(_motion_n[i])
-                + 0.10 * float(_audio_n[i])
-                + 0.12 * face
-                + 0.06 * float(qualities[i])
-                + pri_bonus
-                - exc_penalty
+                0.24 * vq
+                + 0.18 * sr
+                + 0.12 * float(semantic_max[i])
+                + 0.08 * float(lexical)
+                + 0.16 * float(_motion_n[i])
+                + 0.08 * float(_audio_n[i])
+                + 0.10 * face
+                + 0.04 * float(qualities[i])
+                + pri_bonus - exc_penalty
             )
 
-    candidate_indices = sorted(valid_idx, key=lambda i: float(rel_scores[i]), reverse=True)
-    if not candidate_indices:
-        candidate_indices = list(range(len(texts)))
+    _bonus = feedback.learned_bonus(features)
+    if _bonus is not None:
+        rel_scores = rel_scores + _bonus
+        print(f"[FEEDBACK] Applied learned preference bonus (±{float(np.abs(_bonus).max()):.2f})")
 
+    candidate_indices = sorted(valid_idx, key=lambda i: float(rel_scores[i]), reverse=True) or list(range(n))
     top_pool = list(candidate_indices)
 
-    # Provide shot_types so MMR penalises visual repetition (-0.10 per extra duplicate).
-    _pool_shot_types = [
-        visual_meta.get(transcriptions[i].get("path", ""), {}).get("shot_type") or "unknown"
-        for i in range(len(transcriptions))
-    ]
-    # Visual signatures + empty-transcript mask: silent clips all embed the
-    # same, so MMR measures their redundancy on colour histograms instead.
-    _pool_vis_sigs = [
-        visual_meta.get(transcriptions[i].get("path", ""), {}).get("vis_sig")
-        for i in range(len(transcriptions))
-    ]
-    _pool_text_empty = [len((t.get("text") or "").strip()) <= 20 for t in transcriptions]
-    # Greedy knapsack: MMR order, stop when planned screen time fills the budget.
-    chosen = _mmr_select(
-        top_pool, rel_scores, clip_vecs,
-        k=len(top_pool),
-        shot_types=_pool_shot_types,
-        costs=_costs,
-        budget_sec=planning_budget,
-        min_count=min(4, len(top_pool)),
-        vis_sigs=_pool_vis_sigs,
-        text_empty=_pool_text_empty,
-    )
-
-    # Enforce narrative beat coverage first (human-editor style assembly).
-    beat_cover = []
-    used = set()
-    for beat_idx in range(len(story_segments)):
-        ranked_for_beat = sorted(
-            top_pool,
-            key=lambda i: (float(seg_sims[i, beat_idx]) + 0.25 * float(rel_scores[i])),
-            reverse=True,
+    if clip_vecs is not None:
+        chosen = _mmr_select(
+            top_pool, rel_scores, clip_vecs,
+            k=len(top_pool),
+            shot_types=[_vm(i).get("shot_type") or "unknown" for i in range(n)],
+            costs=_costs,
+            budget_sec=planning_budget,
+            min_count=min(4, len(top_pool)),
+            vis_sigs=[_vm(i).get("vis_sig") for i in range(n)],
+            text_empty=[len(texts[i].strip()) <= 20 for i in range(n)],
         )
-        for idx in ranked_for_beat:
-            if idx not in used and qualities[idx] >= 0.15:
-                beat_cover.append(idx)
-                used.add(idx)
-                break
+    else:
+        chosen = list(top_pool)
 
-    # Beat-covering clips get priority, then MMR picks fill the remaining
-    # duration budget. Cap by planned screen time, not clip count.
+    beat_cover: List[int] = []
+    used: set = set()
+    if clip_vecs is not None and segment_vecs is not None:
+        for beat_idx in range(len(story_segments)):
+            ranked_for_beat = sorted(
+                top_pool,
+                key=lambda i: (float(seg_sims[i, beat_idx]) + 0.25 * float(rel_scores[i])),
+                reverse=True,
+            )
+            for idx in ranked_for_beat:
+                if idx not in used and (qualities[idx] >= 0.15 or _vm(idx).get("visual_score", 0) >= 0.5):
+                    beat_cover.append(idx)
+                    used.add(idx)
+                    break
+
     ordered_full = beat_cover + [idx for idx in chosen if idx not in used]
-    ordered = []
+    ordered: List[int] = []
     _spent = 0.0
     _min_n = min(4, len(ordered_full))
     for idx in ordered_full:
@@ -1749,14 +1828,11 @@ def score_clips_with_story(
             break
         ordered.append(idx)
         _spent += _costs[idx]
-
     if not ordered:
         ordered = sorted(chosen, key=lambda i: (int(best_segment[i]), -float(rel_scores[i])))
 
-    # Single structured editorial pass: GPT-4o sees durations + budget, assigns
-    # arc slots (hook → build → climax → resolution), orders, and may drop.
-    # Hook/payoff placement and shot variety are constraints in this prompt;
-    # the old rerank → continuity-check → pin chain overwrote its own work.
+    # ── Step 4: structured editorial arc pass ────────────────────────────
+    _extras: Dict = {}
     _arc_result = _llm_arc_pass(
         story=story_text,
         transcriptions=transcriptions,
@@ -1768,100 +1844,95 @@ def score_clips_with_story(
         budget_sec=planning_budget,
         rel_scores=rel_scores,
         avg_shot_len=avg_shot_len,
+        music_profile=music_profile,
+        extras_out=_extras,
     )
     _arc_applied = bool(_arc_result)
     _arc_weights: Dict[int, float] = {}
     _arc_transitions: Dict[int, str] = {}
     if _arc_result:
         ordered, _arc_weights, _arc_transitions = _arc_result
+    sequence: List[Tuple[int, Optional[int]]] = (
+        _extras.get("sequence") or [(i, None) for i in ordered]
+    ) if _arc_applied else [(i, None) for i in ordered]
+    item_weights = _extras.get("item_weights") or {}
+    item_transitions = _extras.get("item_transitions") or {}
+    item_slots = _extras.get("item_slots") or {}
 
-    # Build enriched result list (dicts with path + visual metadata)
-    result: List[Dict] = []
-    for i in ordered:
+    def _entry_for(i: int, m: Optional[int] = None) -> Dict:
         t = transcriptions[i]
         path = t.get("path", "")
-        if not path:
-            continue
         vm = visual_meta.get(path, {})
-        # Use GPT-4o narrative_role when available; otherwise fall back to
-        # which story beat this clip best matched.
-        role = vm.get("narrative_role") or "development"
-        result.append({
+        moments = vm.get("moments") or vm.get("segments") or []
+        e = {
             "path":            path,
-            "narrative_role":  role,
+            "clip_index":      i,
+            "narrative_role":  vm.get("narrative_role") or "development",
             "shot_type":       vm.get("shot_type", "unknown"),
             "emotion":         vm.get("emotion", "neutral"),
             "visual_score":    vm.get("visual_score", 0.5),
-            # The arc pass's own editorial judgment of relative screen time
-            # for THIS clip in THIS edit — None when the arc pass didn't run,
-            # so editor.py falls back to its fixed role/emotion weight table.
-            "arc_weight":      _arc_weights.get(i),
-            # The arc pass's chosen transition effect for the cut INTO this
-            # clip (None for the opener, or when the arc pass didn't run) —
-            # editor.py falls back to its heuristic transition picker.
-            "arc_transition":  _arc_transitions.get(i),
+            "visual_quality":  vm.get("visual_quality"),
+            "story_relevance": vm.get("story_relevance"),
+            "relevance_score": round(float(rel_scores[i]), 4),
+            "arc_weight":      item_weights.get((i, m), _arc_weights.get(i) if m is None else None),
+            "arc_transition":  item_transitions.get((i, m), _arc_transitions.get(i) if m is None else None),
+            "arc_slot":        item_slots.get((i, m)),
             "description":     vm.get("description", ""),
-            # Real source duration (probed during visual analysis)
+            "tags":            vm.get("tags") or [],
             "duration_sec":    vm.get("duration_sec"),
-            # Visual scene fingerprint — used to break same-scene adjacency
             "vis_sig":         vm.get("vis_sig"),
-            # Vision-guided trim: the model's grounded cut recommendations
+            "face_center":     vm.get("face_center"),
             "best_moment_sec": vm.get("best_moment_sec"),
             "emotional_peak_sec": vm.get("emotional_peak_sec"),
             "trim_start_sec":  vm.get("trim_start_sec"),
             "trim_end_sec":    vm.get("trim_end_sec"),
-            # Multi-window segments for long clips (used by generate_video expansion)
-            "segments":        vm.get("segments") or [],
-        })
+            "moments":         moments,
+            "moment_index":    None,
+            "speech":          {"segments": t.get("segments") or [], "words": t.get("words") or []},
+            "transcript":      texts[i][:500],
+            "features":        features[i],
+        }
+        if m is not None and 0 <= m < len(moments):
+            mo = moments[m]
+            s, en = float(mo["start_sec"]), float(mo["end_sec"])
+            ep = vm.get("emotional_peak_sec")
+            e.update({
+                "trim_start_sec": s, "trim_end_sec": en,
+                "best_moment_sec": mo.get("best_moment_sec", (s + en) / 2),
+                "emotional_peak_sec": ep if (ep is not None and s <= float(ep) <= en) else None,
+                "shot_type": mo.get("shot_type") or e["shot_type"],
+                "emotion": mo.get("emotion") or e["emotion"],
+                "description": mo.get("description") or e["description"],
+                "visual_score": float(mo.get("visual_score") or e["visual_score"] or 0.5),
+                "moment_index": m,
+                "segments": [],
+            })
+        elif _arc_applied:
+            e["segments"] = []  # plain id → the clip's single best window
+        else:
+            top = _top_moments(moments) if len(moments) >= 2 else []
+            e["segments"] = top if len(top) >= 2 else []
+        return e
+
+    result: List[Dict] = [_entry_for(i, m) for i, m in sequence if transcriptions[i].get("path")]
+    full_pool = [_entry_for(i) for i in range(n) if transcriptions[i].get("path")]
+    out["pool"] = full_pool
+    out["visual_meta"] = visual_meta
+    out["arc_applied"] = _arc_applied
 
     if result:
-        # ── shot continuity repair ────────────────────────────────────────
-        # Build the full pool (all transcriptions with metadata) for the fixer
-        full_pool = [
-            {
-                "path": t["path"],
-                **visual_meta.get(t.get("path", ""), _VISUAL_DEFAULT),
-            }
-            for t in transcriptions
-            if t.get("path")
-        ]
-
-        def _cost_of_clip(d: Dict) -> float:
-            """Same planned-cost model as _planned_cost, but for clip dicts."""
-            dur = float(d.get("duration_sec") or 0.0)
-            segs = d.get("segments") or []
-            if len(segs) >= 2:
-                return sum(
-                    max(_min_shot, min(_max_shot,
-                        float(s.get("end_sec", 0.0)) - float(s.get("start_sec", 0.0))))
-                    for s in segs
-                )
-            ts, te = d.get("trim_start_sec"), d.get("trim_end_sec")
-            usable = (
-                float(te) - float(ts)
-                if (ts is not None and te is not None and float(te) > float(ts))
-                else dur
-            )
-            if usable <= 0.0:
-                usable = avg_shot_len
-            return max(_min_shot, min(_max_shot, usable))
-
         result = _fix_shot_continuity(
             result, full_pool, max_fixes=4,
-            cost_of=_cost_of_clip, budget_sec=planning_budget,
+            cost_of=lambda d: planned_cost(d, tone), budget_sec=planning_budget,
             protect_ends=_arc_applied,
         )
-        # Hook/payoff pinning only when the arc pass didn't run — the arc
-        # prompt already places the opener and closer deliberately, and blind
-        # post-swaps were undoing it.
         if not _arc_applied:
             result = _pin_hook_and_payoff(result)
-        # Break up back-to-back near-identical scenes (colour-histogram match)
         result = _reduce_adjacent_similarity(result)
         return result
-    # Final fallback: original order with default metadata
     return [
         {"path": t["path"], "narrative_role": "development",
          "shot_type": "unknown", "emotion": "neutral", "visual_score": 0.5, "description": ""}
         for t in transcriptions if t.get("path")
     ]
+

@@ -2,6 +2,7 @@
 
 def list_available_transitions():
     return [
+        "cut",
         "crossfade",
         "slide_left", "slide_right", "slide_up", "slide_down",
         "zoom_in", "zoom_out",
@@ -178,3 +179,68 @@ def apply_transition(clip1, clip2, transition_type: str, duration: float):
         print(f"⚠️ Transition '{t}' failed ({repr(e)}), falling back to crossfade")
 
     return _crossfade()
+
+
+# ---------------------------------------------------------------------------
+# Deterministic transition picking (hard cuts by default)
+# ---------------------------------------------------------------------------
+
+_EMO_ESCALATE = frozenset({
+    ("calm", "tense"), ("calm", "exciting"), ("tense", "dramatic"),
+    ("neutral", "exciting"), ("happy", "inspiring"), ("neutral", "dramatic"),
+    ("calm", "dramatic"), ("neutral", "tense"), ("happy", "dramatic"),
+})
+_EMO_RESOLVE = frozenset({
+    ("dramatic", "calm"), ("tense", "calm"), ("exciting", "neutral"),
+    ("dramatic", "inspiring"), ("tense", "neutral"), ("sad", "inspiring"),
+    ("exciting", "calm"), ("dramatic", "happy"), ("tense", "happy"),
+})
+MAX_EFFECT_SHARE = 0.30
+
+
+def pick_transitions(metas: list, tone: str) -> list:
+    """Transition INTO each entry i >= 1 (returns len(metas) - 1 names).
+
+    Professional short-form is overwhelmingly hard cuts, so "cut" is the
+    default. The arc pass's explicit choice always wins. Without one, a
+    dissolve marks an emotional resolution (or the payoff) in softer tones,
+    and a punch-in marks rising energy in energetic/epic edits. Heuristic
+    effects never repeat back-to-back and are capped at 30% of cuts.
+    Deterministic: the same plan always gets the same transitions.
+    """
+    vocab = set(list_available_transitions())
+    tone = (tone or "cinematic").strip().lower()
+    soft = tone in ("cinematic", "sentimental", "calm")
+    kinetic = tone in ("energetic", "epic")
+    picks = []
+    from_arc = []
+    for i in range(1, len(metas)):
+        m = metas[i] or {}
+        prev = metas[i - 1] or {}
+        arc_t = (m.get("arc_transition") or "").strip().lower()
+        if arc_t in vocab:
+            picks.append(arc_t)
+            from_arc.append(True)
+            continue
+        role = (m.get("narrative_role") or "").lower()
+        slot = (m.get("arc_slot") or "").lower()
+        pair = ((prev.get("emotion") or "").lower(), (m.get("emotion") or "").lower())
+        choice = "cut"
+        if soft and (role == "payoff" or slot == "resolution") and i == len(metas) - 1:
+            choice = "crossfade"
+        elif soft and pair in _EMO_RESOLVE:
+            choice = "crossfade"
+        elif kinetic and (pair in _EMO_ESCALATE or slot == "climax"):
+            choice = "zoom_in"
+        if choice != "cut" and picks and picks[-1] == choice:
+            choice = "cut"
+        picks.append(choice)
+        from_arc.append(False)
+    cap = max(1, int(MAX_EFFECT_SHARE * len(picks) + 0.999)) if picks else 0
+    effects = [i for i, (p, a) in enumerate(zip(picks, from_arc)) if p != "cut" and not a]
+    arc_effects = sum(1 for p, a in zip(picks, from_arc) if p != "cut" and a)
+    allowed = max(0, cap - arc_effects)
+    # Keep the effect nearest the end (payoff) first, drop the rest beyond cap.
+    for i in sorted(effects, reverse=True)[allowed:]:
+        picks[i] = "cut"
+    return picks

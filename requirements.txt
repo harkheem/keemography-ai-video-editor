@@ -6,7 +6,7 @@ python-multipart>=0.0.9
 # Legacy streamlit (kept for reference, not used in production)
 # streamlit==1.45.1
 python-dotenv==1.0.1
-openai==1.51.0
+openai>=1.51.0,<2
 moviepy==2.1.1
 imageio>=2.34.0
 imageio-ffmpeg>=0.5.1
@@ -21,7 +21,8 @@ wheel>=0.44.0
 httpx<0.28
 beautifulsoup4>=4.12.0
 google-api-python-client>=2.126.0
-google-generativeai>=0.8.0
+google-genai>=1.0.0          # Gemini video analysis (structured JSON output)
+# google-generativeai is deprecated; gemini_client.py still falls back to it if installed
 google-auth>=2.29.0
 google-auth-oauthlib>=1.2.0
 librosa>=0.11.0

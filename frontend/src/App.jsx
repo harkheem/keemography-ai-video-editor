@@ -7,6 +7,11 @@ import {
   pollStatus,
   streamEvents,
   downloadUrl,
+  getPlan,
+  thumbUrl,
+  revisePlan,
+  renderPlan,
+  sendFeedback,
 } from './api'
 
 // ─── tiny helpers ───────────────────────────────────────────────────────────
@@ -487,6 +492,13 @@ function MusicUpload({ musicInfo, musicTrim, targetDuration, onSet, onTrimChange
 // ─── Settings panel ───────────────────────────────────────────────────────────
 
 const TONES = ['Cinematic', 'Energetic', 'Sentimental', 'Epic', 'Calm']
+const ASPECTS = [
+  { value: 'auto', label: 'Auto', hint: 'Match the majority of your clips' },
+  { value: '16:9', label: '16:9', hint: 'Landscape — YouTube, TV' },
+  { value: '9:16', label: '9:16', hint: 'Vertical — Reels, TikTok, Shorts' },
+  { value: '1:1', label: '1:1', hint: 'Square' },
+  { value: '4:5', label: '4:5', hint: 'Portrait feed post' },
+]
 
 function SettingsPanel({ settings, onChange }) {
   const set = (key) => (val) => onChange({ ...settings, [key]: val })
@@ -554,6 +566,31 @@ function SettingsPanel({ settings, onChange }) {
           <span className="text-[0.65rem] text-[#444]">0.15s snappy</span>
           <span className="text-[0.65rem] text-[#444]">1.5s smooth</span>
         </div>
+      </div>
+
+      {/* Aspect ratio */}
+      <div>
+        <p className="text-[0.78rem] text-[#888] font-medium mb-1.5">Output shape</p>
+        <div className="flex flex-wrap gap-2">
+          {ASPECTS.map((a) => (
+            <button
+              key={a.value}
+              onClick={() => set('aspect')(a.value)}
+              title={a.hint}
+              className={
+                'px-3 py-1.5 rounded-full text-xs font-bold border pill-transition ' +
+                (settings.aspect === a.value
+                  ? 'bg-[#1a0808] border-[#e63939] text-[#ff7070]'
+                  : 'bg-[#0e0e0e] border-[#222] text-[#444] hover:border-[#444]')
+              }
+            >
+              {a.label}
+            </button>
+          ))}
+        </div>
+        <p className="text-[0.65rem] text-[#444] mt-1">
+          Crops follow detected faces, so subjects stay in frame when reframing.
+        </p>
       </div>
 
       {/* Toggles */}
@@ -793,6 +830,250 @@ function ResultPanel({ jobId }) {
   )
 }
 
+// ─── Storyboard ───────────────────────────────────────────────────────────────
+
+function clipOf(ref) {
+  return String(ref || '').split('#')[0].split('.')[0]
+}
+
+function StoryCard({ jobId, item, index, count, onMove, onRemove, onLock }) {
+  const role = item.role || 'development'
+  const badge = BADGE_STYLE[role] || BADGE_STYLE.broll
+  return (
+    <div
+      className={
+        'flex gap-3 bg-[#0d0d0d] border rounded-xl p-2.5 ' +
+        (item.locked ? 'border-[#5a4a10]' : 'border-[#1c1c1c]')
+      }
+    >
+      <div className="flex flex-col items-center justify-center w-5 text-[0.7rem] text-[#555] font-bold">
+        {index + 1}
+      </div>
+      <img
+        src={thumbUrl(jobId, item.id)}
+        alt=""
+        loading="lazy"
+        className="w-[104px] h-[58px] object-cover rounded-lg bg-black flex-shrink-0"
+      />
+      <div className="flex-1 min-w-0">
+        <div className="flex flex-wrap items-center gap-1 mb-1">
+          <span className={`text-[0.58rem] font-bold px-1.5 py-0.5 rounded border uppercase ${badge}`}>{role}</span>
+          {item.slot && (
+            <span className="text-[0.58rem] font-bold px-1.5 py-0.5 rounded border uppercase bg-[#141414] text-[#e6b339] border-[#3a3010]">
+              {item.slot}
+            </span>
+          )}
+          <span className="text-[0.6rem] text-[#888]">{item.emotion} · {item.shot.replace('_', ' ')}</span>
+          <span className="text-[0.6rem] text-[#e63939] font-bold ml-auto">{(item.seconds || 0).toFixed(1)}s</span>
+        </div>
+        <p className="text-[0.74rem] text-[#ccc] leading-snug line-clamp-2">
+          {item.description || item.name}
+        </p>
+        {item.transcript && (
+          <p className="text-[0.66rem] text-[#666] italic truncate mt-0.5">“{item.transcript}”</p>
+        )}
+        {index > 0 && item.transition_in && item.transition_in !== 'cut' && (
+          <p className="text-[0.6rem] text-[#557] mt-0.5">↳ {item.transition_in} in</p>
+        )}
+      </div>
+      <div className="flex flex-col gap-1 flex-shrink-0">
+        <button disabled={index === 0 || item.locked} onClick={() => onMove(index, -1)}
+          className="text-[#666] hover:text-white disabled:opacity-20 text-xs">▲</button>
+        <button disabled={index === count - 1 || item.locked} onClick={() => onMove(index, 1)}
+          className="text-[#666] hover:text-white disabled:opacity-20 text-xs">▼</button>
+        <button onClick={() => onLock(index)} title={item.locked ? 'Unlock' : 'Lock in place'}
+          className={'text-xs ' + (item.locked ? 'text-[#e6b339]' : 'text-[#444] hover:text-[#e6b339]')}>
+          {item.locked ? '🔒' : '🔓'}
+        </button>
+        <button disabled={item.locked} onClick={() => onRemove(index)} title="Remove"
+          className="text-[#444] hover:text-[#e63939] disabled:opacity-20 text-xs">✕</button>
+      </div>
+    </div>
+  )
+}
+
+function Storyboard({ jobId, data, busy, onRender, reviewPass, setReviewPass }) {
+  const [items, setItems] = useState(data.plan || [])
+  const [pool, setPool] = useState(data.pool || [])
+  const [title, setTitle] = useState(data.title || '')
+  const [instruction, setInstruction] = useState('')
+  const [notes, setNotes] = useState(data.notes || '')
+  const [revising, setRevising] = useState(false)
+  const [err, setErr] = useState('')
+  const [showPool, setShowPool] = useState(false)
+
+  useEffect(() => {
+    setItems(data.plan || [])
+    setPool(data.pool || [])
+    setTitle(data.title || '')
+    setNotes(data.notes || '')
+  }, [data])
+
+  const total = items.reduce((s, it) => s + (it.seconds || 0), 0)
+  const target = data.target_duration_sec || 0
+
+  const move = (i, d) => {
+    const j = i + d
+    if (j < 0 || j >= items.length || items[j].locked) return
+    const next = [...items]
+    ;[next[i], next[j]] = [next[j], next[i]]
+    setItems(next)
+  }
+  const remove = (i) => {
+    const it = items[i]
+    const rest = items.filter((_, k) => k !== i)
+    setItems(rest)
+    const c = clipOf(it.ref)
+    if (!rest.some((x) => clipOf(x.ref) === c) && !pool.some((p) => p.ref === c)) {
+      setPool([{ ...it, id: c, ref: c, locked: false, moments: [] }, ...pool])
+    }
+  }
+  const lock = (i) => setItems(items.map((it, k) => (k === i ? { ...it, locked: !it.locked } : it)))
+  const add = (p, ref) => {
+    setItems([...items, { ...p, id: ref, ref, locked: false, transition_in: null }])
+    setPool(pool.filter((x) => x.ref !== p.ref))
+  }
+
+  const handleRevise = async () => {
+    setErr('')
+    setRevising(true)
+    try {
+      const res = await revisePlan(jobId, items, instruction)
+      setItems(res.plan)
+      setPool(res.pool)
+      setNotes(res.notes || (instruction ? '' : 'Edits saved.'))
+      setInstruction('')
+    } catch (e) {
+      setErr(e.message)
+    } finally {
+      setRevising(false)
+    }
+  }
+
+  return (
+    <Panel>
+      <div className="flex items-center justify-between mb-3">
+        <Label>Storyboard</Label>
+        <p className={'text-[0.72rem] font-semibold ' + (target && Math.abs(total - target * 1.15) > target * 0.35 ? 'text-[#e6b339]' : 'text-[#777]')}>
+          ~{total.toFixed(0)}s planned · {target}s target
+        </p>
+      </div>
+
+      <div className="mb-3">
+        <p className="text-[0.7rem] text-[#666] mb-1">Title card</p>
+        <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Opening title" />
+      </div>
+
+      <div className="space-y-1.5">
+        {items.map((it, i) => (
+          <StoryCard key={it.id + ':' + i} jobId={jobId} item={it} index={i} count={items.length}
+            onMove={move} onRemove={remove} onLock={lock} />
+        ))}
+      </div>
+
+      <button onClick={() => setShowPool(!showPool)}
+        className="text-[0.75rem] text-[#777] hover:text-[#e63939] mt-3">
+        {showPool ? '▲' : '▼'} Unused clips ({pool.length})
+      </button>
+      {showPool && (
+        <div className="mt-2 space-y-1.5 max-h-[320px] overflow-y-auto pr-1">
+          {pool.map((p) => (
+            <div key={p.ref} className="flex gap-2 items-start bg-[#0a0a0a] border border-[#181818] rounded-xl p-2">
+              <img src={thumbUrl(jobId, p.ref)} alt="" loading="lazy"
+                className="w-[80px] h-[45px] object-cover rounded bg-black flex-shrink-0" />
+              <div className="flex-1 min-w-0">
+                <p className="text-[0.7rem] text-[#aaa] line-clamp-2">{p.description || p.name}</p>
+                <div className="flex flex-wrap gap-1 mt-1">
+                  <button onClick={() => add(p, p.ref)}
+                    className="text-[0.62rem] px-2 py-0.5 rounded border border-[#2a2a2a] text-[#ccc] hover:border-[#e63939]">
+                    + Add ({(p.seconds || 0).toFixed(1)}s)
+                  </button>
+                  {(p.moments || []).map((m) => (
+                    <button key={m.ref} onClick={() => add({ ...p, description: m.description || p.description,
+                      seconds: Math.max(1.5, (m.end || 0) - (m.start || 0)) }, m.ref)}
+                      title={m.description}
+                      className="text-[0.62rem] px-2 py-0.5 rounded border border-[#222] text-[#888] hover:border-[#e63939]">
+                      + {Number(m.start).toFixed(0)}–{Number(m.end).toFixed(0)}s
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          ))}
+          {!pool.length && <p className="text-[0.7rem] text-[#444]">Every clip is already in the edit.</p>}
+        </div>
+      )}
+
+      <Divider />
+      <p className="text-[0.75rem] text-[#888] mb-1.5">Tell the editor what to change</p>
+      <Textarea rows={2} value={instruction} onChange={(e) => setInstruction(e.target.value)}
+        placeholder="e.g. shorter intro, more of the dog, end on the sunset shot" />
+      <div className="flex gap-2 mt-2">
+        <Btn onClick={handleRevise} disabled={revising || busy} className="flex-1">
+          {revising ? 'Revising…' : instruction.trim() ? '✨ Apply change' : 'Save edits'}
+        </Btn>
+      </div>
+      {notes && <p className="text-[0.72rem] text-[#6de06d] mt-2">{notes}</p>}
+      {err && <p className="text-[0.72rem] text-[#e63939] mt-2">{err}</p>}
+
+      <Divider />
+      <div className="flex items-center justify-between mb-3">
+        <Toggle label="AI review pass (draft → critique → fix)" value={reviewPass} onChange={setReviewPass} />
+      </div>
+      <Btn primary onClick={() => onRender(items, title)} disabled={busy || revising || !items.length}
+        className="w-full py-3.5">
+        🎬  Render this cut
+      </Btn>
+    </Panel>
+  )
+}
+
+function ReviewSummary({ review }) {
+  if (!review || !review.critique) return null
+  const c = review.critique
+  return (
+    <Panel>
+      <p className="text-[0.85rem] font-semibold text-white mb-1">
+        🧐 AI review {c.score != null && <span className="text-[#e63939]">· draft scored {c.score}/10</span>}
+      </p>
+      {c.summary && <p className="text-[0.75rem] text-[#999] mb-2">{c.summary}</p>}
+      {(c.issues || []).length > 0 && (
+        <ul className="text-[0.72rem] text-[#888] list-disc pl-4 space-y-0.5">
+          {c.issues.map((it, i) => (
+            <li key={i}>#{it.position} @ {it.time_sec}s — {it.problem}</li>
+          ))}
+        </ul>
+      )}
+      <p className="text-[0.72rem] mt-2 text-[#6de06d]">
+        {review.revised ? `Fixed before the final render: ${review.notes || ''}` : 'No changes were needed.'}
+      </p>
+    </Panel>
+  )
+}
+
+function RateResult({ jobId }) {
+  const [rated, setRated] = useState(null)
+  const rate = async (r) => {
+    try {
+      await sendFeedback(jobId, r)
+      setRated(r)
+    } catch {}
+  }
+  return (
+    <div className="flex items-center justify-center gap-3 mt-3 text-[0.75rem] text-[#666]">
+      {rated ? (
+        <span>Thanks — the editor learns from this.</span>
+      ) : (
+        <>
+          <span>How was this cut?</span>
+          <button onClick={() => rate('up')} className="hover:scale-110 transition-transform">👍</button>
+          <button onClick={() => rate('down')} className="hover:scale-110 transition-transform">👎</button>
+        </>
+      )}
+    </div>
+  )
+}
+
 // ─── Step indicator ───────────────────────────────────────────────────────────
 
 function StepBar({ step, onBack }) {
@@ -845,6 +1126,7 @@ const DEFAULT_SETTINGS = {
   transitionDuration: 0.3,
   mixOriginalAudio: false,
   showOpeningCard: true,
+  aspect: 'auto',
 }
 
 export default function App() {
@@ -865,12 +1147,16 @@ export default function App() {
 
   // ── Job state ───────────────────────────────────────────────────────────
   const [jobId, setJobId] = useState(null)
-  const [jobStatus, setJobStatus] = useState(null) // null | running | done | error
+  const [jobStatus, setJobStatus] = useState(null) // null | running | planned | done | error
   const [progress, setProgress] = useState(0)
   const [message, setMessage] = useState('')
   const [clipAnalysis, setClipAnalysis] = useState([])
   const [error, setError] = useState('')
   const [startTime, setStartTime] = useState(null)
+  const [planData, setPlanData] = useState(null)
+  const [review, setReview] = useState(null)
+  const [useStoryboard, setUseStoryboard] = useState(true)
+  const [reviewPass, setReviewPass] = useState(false)
   const cleanupRef = useRef(null)
 
   // ── Cleanup SSE on unmount ──────────────────────────────────────────────
@@ -880,6 +1166,46 @@ export default function App() {
   const handleAddClips = (newClips) => setClips((prev) => [...prev, ...newClips])
   const handleRemoveClip = (i) => setClips((prev) => prev.filter((_, idx) => idx !== i))
 
+  const fail = (msg) => {
+    setJobStatus('error')
+    setMessage(msg)
+    setError(msg)
+  }
+
+  // Follow a job's SSE stream until it finishes, pauses for the storyboard, or fails.
+  const followJob = (id) => {
+    cleanupRef.current?.()
+    cleanupRef.current = streamEvents(
+      id,
+      (data) => {
+        if (typeof data.progress === 'number' && data.progress >= 0) setProgress(data.progress)
+        if (data.message) setMessage(data.message)
+      },
+      async (doneData) => {
+        if (doneData.status === 'error') {
+          fail(doneData.error || 'Job failed')
+          return
+        }
+        if (doneData.status === 'planned') {
+          try {
+            setPlanData(await getPlan(id))
+            setJobStatus('planned')
+          } catch (e) {
+            fail(e.message)
+          }
+          return
+        }
+        setJobStatus(doneData.status)
+        try {
+          const s = await pollStatus(id)
+          if (s.clip_analysis?.length) setClipAnalysis(s.clip_analysis)
+          setReview(s.review || null)
+        } catch {}
+      },
+      (err) => fail(err.message)
+    )
+  }
+
   // ── Generate ─────────────────────────────────────────────────────────────
   const handleGenerate = async () => {
     setError('')
@@ -887,6 +1213,8 @@ export default function App() {
     setProgress(0)
     setMessage('Starting…')
     setClipAnalysis([])
+    setPlanData(null)
+    setReview(null)
     setJobId(null)
     setStartTime(Date.now())
 
@@ -899,44 +1227,58 @@ export default function App() {
         transitionDuration: settings.transitionDuration,
         mixOriginalAudio: settings.mixOriginalAudio,
         showOpeningCard: settings.showOpeningCard,
+        aspect: settings.aspect,
         musicPath: musicInfo?.path || null,
         musicStartSec: musicTrim.start,
         musicEndSec: musicTrim.end,
         priorityKeywords: priorityKw,
         excludeKeywords: excludeKw,
         apiKey: apiKeyInput || null,
+        storyboard: useStoryboard,
+        reviewPass,
       })
       setJobId(job_id)
-
-      const cleanup = streamEvents(
-        job_id,
-        (data) => {
-          if (typeof data.progress === 'number') setProgress(data.progress)
-          if (data.message) setMessage(data.message)
-        },
-        async (doneData) => {
-          setJobStatus(doneData.status)
-          if (doneData.status === 'error' && doneData.error) {
-            setMessage(doneData.error)
-            setError(doneData.error)
-          }
-          try {
-            const s = await pollStatus(job_id)
-            if (s.clip_analysis?.length) setClipAnalysis(s.clip_analysis)
-          } catch {}
-        },
-        (err) => {
-          setJobStatus('error')
-          setMessage(err.message)
-          setError(err.message)
-        }
-      )
-      cleanupRef.current = cleanup
+      followJob(job_id)
     } catch (e) {
-      setJobStatus('error')
-      setMessage(e.message)
+      fail(e.message)
+    }
+  }
+
+  // ── Render the (edited) storyboard ──────────────────────────────────────
+  const handleRender = async (items, title) => {
+    setError('')
+    setClipAnalysis([])
+    setReview(null)
+    setJobStatus('running')
+    setProgress(67)
+    setMessage('Rendering…')
+    setStartTime(Date.now())
+    try {
+      await renderPlan(jobId, items, { title, reviewPass })
+      followJob(jobId)
+    } catch (e) {
+      fail(e.message)
+    }
+  }
+
+  const backToStoryboard = async () => {
+    try {
+      setPlanData(await getPlan(jobId))
+      setJobStatus('planned')
+    } catch (e) {
       setError(e.message)
     }
+  }
+
+  const resetJob = () => {
+    setJobStatus(null)
+    setJobId(null)
+    setProgress(0)
+    setMessage('')
+    setClipAnalysis([])
+    setPlanData(null)
+    setReview(null)
+    setError('')
   }
 
   const isRunning = jobStatus === 'running'
@@ -1122,7 +1464,7 @@ export default function App() {
         {step === 3 && (
           <div>
             {/* Summary */}
-            {!isRunning && jobStatus !== 'done' && (
+            {!isRunning && jobStatus !== 'done' && jobStatus !== 'planned' && (
               <Panel>
                 <Label>Ready to generate</Label>
                 <div className="space-y-1.5 text-[0.82rem] text-[#999]">
@@ -1138,15 +1480,29 @@ export default function App() {
                     <span className="text-[#555] mr-2">Duration</span>
                     <span className="text-white font-semibold">{settings.targetDuration}s</span>
                   </p>
+                  <p>
+                    <span className="text-[#555] mr-2">Shape</span>
+                    <span className="text-white font-semibold">{settings.aspect}</span>
+                  </p>
                   <p className="text-[#555] mt-2 italic leading-snug line-clamp-2">
                     "{storyline.slice(0, 120)}{storyline.length > 120 ? '…' : ''}"
                   </p>
                 </div>
+                <div className="flex flex-col gap-2 mt-4">
+                  <Toggle label="Review storyboard before rendering" value={useStoryboard} onChange={setUseStoryboard} />
+                  <Toggle label="AI review pass (slower, catches weak cuts)" value={reviewPass} onChange={setReviewPass} />
+                </div>
               </Panel>
             )}
 
+            {/* Storyboard */}
+            {jobStatus === 'planned' && planData && jobId && (
+              <Storyboard jobId={jobId} data={planData} busy={isRunning} onRender={handleRender}
+                reviewPass={reviewPass} setReviewPass={setReviewPass} />
+            )}
+
             {/* Generate button */}
-            {!isRunning && jobStatus !== 'done' && (
+            {!isRunning && jobStatus !== 'done' && jobStatus !== 'planned' && (
               <>
                 <Btn
                   primary
@@ -1192,6 +1548,13 @@ export default function App() {
             {jobStatus === 'done' && jobId && (
               <>
                 <ResultPanel jobId={jobId} />
+                <RateResult jobId={jobId} />
+                <ReviewSummary review={review} />
+                <div className="flex justify-center mt-3">
+                  <Btn onClick={backToStoryboard} className="text-xs px-3 py-1.5">
+                    🎞  Edit storyboard & re-render
+                  </Btn>
+                </div>
                 <div className="flex gap-3 mt-4">
                   <Btn
                     primary
@@ -1201,15 +1564,7 @@ export default function App() {
                     🔄  Regenerate
                   </Btn>
                   <Btn
-                    onClick={() => {
-                      setJobStatus(null)
-                      setJobId(null)
-                      setProgress(0)
-                      setMessage('')
-                      setClipAnalysis([])
-                      setError('')
-                      setStep(2)
-                    }}
+                    onClick={() => { resetJob(); setStep(2) }}
                     className="flex-1 py-3"
                   >
                     ✏️  Edit & Regenerate
@@ -1217,16 +1572,7 @@ export default function App() {
                 </div>
                 <div className="flex justify-center mt-3">
                   <button
-                    onClick={() => {
-                      setStep(1)
-                      setJobStatus(null)
-                      setJobId(null)
-                      setProgress(0)
-                      setMessage('')
-                      setClipAnalysis([])
-                      setError('')
-                      setClips([])
-                    }}
+                    onClick={() => { resetJob(); setStep(1); setClips([]) }}
                     className="text-xs text-[#555] hover:text-[#aaa] transition-colors cursor-pointer"
                   >
                     ↩ Start new video
@@ -1238,19 +1584,16 @@ export default function App() {
             {/* Error recovery buttons */}
             {jobStatus === 'error' && !isRunning && (
               <div className="flex gap-3 mt-3">
+                {planData && (
+                  <Btn onClick={backToStoryboard} className="flex-1 py-3">
+                    🎞  Back to storyboard
+                  </Btn>
+                )}
                 <Btn primary onClick={handleGenerate} className="flex-1 py-3">
                   🔄  Try Again
                 </Btn>
                 <Btn
-                  onClick={() => {
-                    setJobStatus(null)
-                    setJobId(null)
-                    setProgress(0)
-                    setMessage('')
-                    setClipAnalysis([])
-                    setError('')
-                    setStep(2)
-                  }}
+                  onClick={() => { resetJob(); setStep(2) }}
                   className="flex-1 py-3"
                 >
                   ✏️  Edit & Retry

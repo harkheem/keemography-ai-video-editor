@@ -149,6 +149,9 @@ export async function startGenerate(params) {
   form.append('priority_keywords', params.priorityKeywords || '')
   form.append('exclude_keywords', params.excludeKeywords || '')
   if (params.apiKey) form.append('api_key', params.apiKey)
+  form.append('storyboard', String(!!params.storyboard))
+  form.append('review_pass', String(!!params.reviewPass))
+  form.append('aspect', params.aspect || 'auto')
   form.append('session_id', getSessionId())
 
   const res = await fetch(`${BASE}/generate`, { method: 'POST', body: form })
@@ -220,6 +223,57 @@ export async function deleteJob(jobId) {
   const res = await fetch(`${BASE}/job/${jobId}?session_id=${getSessionId()}`, { method: 'DELETE' })
   if (!res.ok) throw new Error(`Delete failed: ${res.statusText}`)
   return res.json() // { deleted }
+}
+
+// ---------------------------------------------------------------------------
+// Storyboard: fetch the plan, revise it, render it, rate the result
+// ---------------------------------------------------------------------------
+async function jsonOrThrow(res, what) {
+  if (!res.ok) {
+    const detail = await res.json().catch(() => ({}))
+    throw new Error(detail.detail || `${what} failed: ${res.statusText}`)
+  }
+  return res.json()
+}
+
+export async function getPlan(jobId) {
+  const res = await fetch(`${BASE}/plan/${jobId}?session_id=${getSessionId()}`)
+  return jsonOrThrow(res, 'Loading storyboard') // { plan, pool, title, target_duration_sec, notes, review }
+}
+
+export function thumbUrl(jobId, ref) {
+  return `${BASE}/thumb/${jobId}/${encodeURIComponent(ref)}?session_id=${getSessionId()}`
+}
+
+const toItems = (items) => items.map((it) => ({ ref: it.id || it.ref, locked: !!it.locked }))
+
+export async function revisePlan(jobId, items, instruction) {
+  const res = await fetch(`${BASE}/revise/${jobId}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ session_id: getSessionId(), items: toItems(items), instruction }),
+  })
+  return jsonOrThrow(res, 'Revision')
+}
+
+export async function renderPlan(jobId, items, { title, reviewPass } = {}) {
+  const res = await fetch(`${BASE}/render/${jobId}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      session_id: getSessionId(), items: toItems(items), title, review_pass: !!reviewPass,
+    }),
+  })
+  return jsonOrThrow(res, 'Render')
+}
+
+export async function sendFeedback(jobId, rating) {
+  const res = await fetch(`${BASE}/feedback/${jobId}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ session_id: getSessionId(), rating }),
+  })
+  return jsonOrThrow(res, 'Feedback')
 }
 
 // ---------------------------------------------------------------------------
