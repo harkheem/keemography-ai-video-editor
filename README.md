@@ -1,196 +1,148 @@
 # KEEMOGRAPHY AI Video Editor
 
-Turn a rough set of video clips into a story-driven short edit — powered by Gemini video-native analysis (primary), Whisper transcription, and embedding-based clip ranking, with GPT-4o frame analysis as an automatic fallback.
+Turn a rough set of video clips into a story-driven short edit. Gemini watches every clip, an editorial model arranges the best moments into a story arc timed to your music, you review and tweak the storyboard, and an optional AI review pass watches a draft and fixes weak cuts before the final render.
+
+## How an edit is made
+
+```
+clips ──► transcribe (Whisper word timestamps, or Gemini)          ┐
+      ──► local probes: motion, audio energy, faces, scene colour  │ cached by clip content
+      ──► Gemini video analysis: shots, emotion, quality,          │ (story-agnostic)
+          grounded timestamps, distinct "moments" per clip         ┘
+      ──► story-fit pass: every clip scored against the story AND each other
+      ──► ranking: semantic + vision + sensory + learned user preferences
+      ──► arc pass: orders clips/moments into hook → build → climax → resolution,
+          climax placed on the music's drop, hard cuts by default
+      ──► STORYBOARD (optional): reorder, lock, swap, "make the intro shorter…"
+      ──► AI REVIEW (optional): draft render → Gemini critique → revised plan
+      ──► render: speech-safe trims, cuts on downbeats, J/L-cuts, face-guided
+          reframing, exact target duration, native 4K replay
+```
 
 ## Architecture
 
 ```
 ┌──────────────────────────────────┐
-│  React + Vite + Tailwind (SPA)   │  3-step wizard UI
+│  React + Vite + Tailwind (SPA)   │  Clips → Settings → Generate / Storyboard
 └────────────────┬─────────────────┘
                  │ REST + SSE
 ┌────────────────▼─────────────────┐
-│  FastAPI backend (uvicorn)       │  /api/* endpoints
-│  ├── backend/main.py             │  job queue, file management
-│  ├── app_utils.py                │  chunking, transcription helpers
-│  ├── scoring.py                  │  Gemini video-native / GPT-4o fallback
-│  ├── editor.py                   │  MoviePy + FFmpeg rendering
-│  └── transition.py               │  crossfade / xfade library
+│  FastAPI backend (uvicorn)       │
+│  backend/main.py   jobs (persisted), analyse/render phases, storyboard API
+│  scoring.py        vision, story fit, ranking, arc pass → plan entries
+│  planner.py        storyboard edits, NL revisions, draft critique, feedback labels
+│  editor.py         timeline assembly + render
+│  allocation.py     screen-time math (pure)
+│  transition.py     effects + deterministic picker (cuts by default)
+│  speech.py         word-safe cut points, J/L-cut planning
+│  music.py          beats, downbeats, energy, drops, trim window
+│  render_4k.py      4K proxy workflow + native-res ffmpeg replay
+│  gemini_client.py  google-genai with JSON-schema output
+│  llm.py            OpenAI JSON calls, model selection by env
+│  cache.py          content-addressed analysis cache
+│  feedback.py       learns ranking preferences from user edits/ratings
+│  app_utils.py      chunked Whisper transcription with timestamps
 └──────────────────────────────────┘
 ```
 
-The FastAPI server also statically serves the built React frontend, so a single container handles everything.
-
-A legacy `app.py` Streamlit interface is still present but is not the production entrypoint.
+The FastAPI server also serves the built React frontend, so one container runs everything.
 
 ## Features
 
-- **Story-first editing** — rank and arrange clips by semantic similarity to your narrative prompt using OpenAI embeddings.
-- **Video-native clip analysis (recommended)** — with `GOOGLE_API_KEY` set, each clip is watched end-to-end by Gemini 2.5 Flash (motion, pacing, and audio included): narrative role, shot type, emotion, visual quality vs story relevance, plus **grounded timestamps** — best moment, emotional peak, and suggested in/out trim points.
-- **GPT-4o frame fallback** — without a Google key, the same analysis runs on sampled frames via GPT-4o (no motion/audio awareness; timestamps are estimates).
-- **Local sensory scoring** — motion magnitude (ffmpeg), audio energy (librosa), face presence (OpenCV), and colour-histogram scene signatures feed clip ranking and shot-variety checks at zero API cost.
-- **Duration-aware selection** — the target length is a hard budget: clips are chosen knapsack-style, allocations waterfilled exactly, and cut boundaries land the render within a fraction of a second of the requested duration (footage permitting — the editor delivers shorter and warns rather than freeze-pad).
-- **Whisper transcription** — clips are transcribed with automatic chunking for files over 24 MB.
-- **Beat-aligned editing** — librosa analyzes the music track for beats and transients; cuts snap to the beat grid.
-- **AI music trim** — GPT-4o suggests the best start/end window of an uploaded track.
-- **URL ingest** — paste direct MP4, Google Drive share, or Dropbox links; the backend normalizes and downloads them.
-- **Real-time progress** — SSE stream pushes stage/percentage updates to the frontend during the job.
-- **Tone presets** — Cinematic / Energetic / Sentimental / Epic / Calm adjusts pacing, clip length, and default music selection.
-- **Audio options** — keep original audio, replace with music, or mix (ducked background music).
-- **Opening title card** — optional title frame at the start of the export.
-- **Keyword filters** — boost clips matching priority keywords; drop clips matching exclusion keywords.
-- **4K support** — xfade transitions with timebase normalization for high-resolution footage.
-- **Docker / Railway ready** — single `Dockerfile` builds and serves the full stack.
-
-## Tech Stack
-
-| Layer | Technology |
-|---|---|
-| Frontend | React 18, Vite, Tailwind CSS |
-| Backend | Python 3.11, FastAPI, uvicorn |
-| AI | Google `gemini-2.5-flash` (video-native, primary) · OpenAI `whisper-1`, `text-embedding-3-small`, `gpt-4o` (arc pass + frame fallback) |
-| Video | MoviePy 2, FFmpeg, imageio-ffmpeg |
-| Audio | librosa, scipy, soundfile |
-| Deploy | Docker, Railway |
-
-## Project Structure
-
-```
-ai_video_editor_mvp/
-├── backend/
-│   ├── main.py           # FastAPI app — routes, job queue, SSE
-│   └── music/            # Default tone soundtrack assets
-├── frontend/
-│   ├── src/
-│   │   ├── App.jsx       # 3-step wizard (Clips → Settings → Generate)
-│   │   └── api.js        # Typed fetch helpers for all /api/* endpoints
-│   ├── package.json
-│   └── vite.config.js
-├── app_utils.py          # Shared helpers: chunking, transcription, path utils
-├── editor.py             # Timeline assembly and FFmpeg render pipeline
-├── scoring.py            # GPT-4o vision + embedding-based clip scoring
-├── transition.py         # Crossfade / xfade transition effects
-├── app.py                # Legacy Streamlit UI (not used in production)
-├── requirements.txt      # Python dependencies
-├── Dockerfile            # Single-container build (Python + Node + ffmpeg)
-├── .env                  # Local secrets (not committed)
-└── runtime.txt           # Python version pin
-```
+- **Storyboard review** — before rendering, see the planned sequence as thumbnails with roles, arc slots and durations. Reorder, lock, remove, add clips or individual moments from the unused pool, edit the title, or type a change ("shorter intro, more of the dog") and the editor model revises the plan around your locks.
+- **AI review pass** — renders a fast low-res draft, has Gemini watch it and list concrete problems (weak opener, repeated scene, cut mid-gesture, dead stretch), revises the plan, then renders the final cut. The critique is shown with the result.
+- **Moments, not clips** — Gemini logs the distinct usable shots inside each clip; the arc pass can use several moments of one long clip as separate, non-adjacent shots.
+- **Story fit judged comparatively** — one pass scores all clips against the story together, so relevance is spread out instead of clustered.
+- **Music-aware structure** — tempo, bar downbeats and drops are detected. The arc pass places the climax on the drop; the editor snaps that cut onto it and snaps other cuts to downbeats, then beats.
+- **Speech-safe cutting** — Whisper word timestamps keep every in/out point out of the middle of a word, preferring sentence ends. Beat snapping and duration correction respect them too.
+- **J-cuts and L-cuts** — at hard cuts between dialogue clips, the incoming line can pre-lap under the outgoing shot, or the outgoing phrase can finish under the new shot.
+- **Hard cuts by default** — dissolves only for emotional resolution in softer tones, punch-ins only in energetic/epic edits, capped at 30% of cuts, never random.
+- **Reframing** — output Auto, 16:9, 9:16, 1:1 or 4:5. Crops centre on detected faces rather than the frame centre, including in the native-4K replay.
+- **Story title card** — the opening card uses a short AI-written title (editable in the storyboard).
+- **Learns from you** — storyboard edits and 👍/👎 ratings are logged as preference data; after enough samples a logistic model adds a bounded bonus to clip ranking.
+- **Fast regenerate** — transcripts, vision analysis and local probes are cached by file content, so Regenerate, a new story or a new tone skip the expensive calls.
+- **Duration-exact** — knapsack selection, exact waterfill allocation and residual correction land within a fraction of a second of the target (footage permitting).
+- **Jobs survive restarts** — job records are persisted; a storyboard interrupted by a restart can still be rendered.
+- **URL ingest, chunked uploads, SSE progress, A/B vision comparison, Docker/Railway** — unchanged.
 
 ## Requirements
 
-- Python 3.11+
-- Node.js 18+ (for local frontend development)
-- FFmpeg installed and available in `PATH`
-- OpenAI API key
+- Python 3.11+, Node.js 18+, FFmpeg on `PATH`
+- `GOOGLE_API_KEY` (Gemini video analysis, draft review) and `OPENAI_API_KEY` (Whisper, embeddings, story/arc passes)
 
 ```bash
-# macOS
-brew install ffmpeg node
+brew install ffmpeg node   # macOS
 ```
 
-## Local Development
-
-### 1. Python environment
+## Local development
 
 ```bash
-python3.11 -m venv .venv311
-source .venv311/bin/activate
+python3 -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
-```
-
-### 2. Environment variables
-
-Create `.env` in the project root:
-
-```env
-OPENAI_API_KEY=sk-...        # required — Whisper, embeddings, editorial arc pass
-GOOGLE_API_KEY=...           # recommended — enables Gemini 2.5 Flash video-native
-                             # clip analysis (primary path). Without it, analysis
-                             # falls back to GPT-4o frame sampling automatically.
-# VISION_AB_COMPARE=1        # optional — run BOTH analysis paths on each job and
-                             # write a side-by-side markdown report (see below)
-```
-
-### Vision A/B comparison mode
-
-Set `VISION_AB_COMPARE=1` (with both API keys present) and every `/api/generate`
-job analyzes the clips twice — Gemini video-native (A) and GPT-4o frames (B) —
-then writes a markdown report comparing selected clips, order, trim windows,
-best-moment and emotional-peak timestamps. The report path is pushed over the
-SSE progress stream (`A/B report saved: …`) and logged; the Gemini result drives
-the actual render. Use it on real footage to validate the analysis quality
-before committing, then unset it (it doubles analysis cost and latency).
-
-### 3. Start the backend
-
-```bash
 uvicorn backend.main:app --reload --port 8000
+
+cd frontend && npm install && npm run dev   # http://localhost:5173, proxies /api → :8000
 ```
 
-### 4. Start the frontend (dev mode with HMR)
+Run the tests (ffmpeg required for the integration tests):
 
 ```bash
-cd frontend
-npm install
-npm run dev        # serves at http://localhost:5173, proxies /api → :8000
+.venv/bin/python -m pytest -q
 ```
 
-Open `http://localhost:5173`.
+## Environment variables
 
-## Production Build (Docker)
+| Variable | Default | Purpose |
+|---|---|---|
+| `OPENAI_API_KEY` / `API_KEY` | — | Whisper, embeddings, story plan, story fit, arc pass, revisions |
+| `GOOGLE_API_KEY` | — | Gemini video analysis (primary), AI review pass |
+| `GEMINI_MODEL` | `gemini-3.8-flash` | Gemini model for analysis and critique |
+| `ARC_MODEL` | `gpt-4o` | Arc pass + storyboard revisions — point at your strongest reasoning model |
+| `PLAN_MODEL` | `gpt-4o` | Story plan + story-fit scoring |
+| `TRANSCRIBER` | `whisper` | `gemini` takes transcripts from the Gemini analysis call instead of Whisper (one fewer provider; segment-level timing only, so J-cuts are coarser) |
+| `VISION_WORKERS` | `4` | Concurrent clip analyses |
+| `ANALYSIS_CACHE_DIR` | `~/.cache/keemography` | Analysis cache, job records, feedback log |
+| `ANALYSIS_CACHE` | `1` | `0` disables the cache |
+| `JOBS_DIR` | `<cache>/jobs` | Persisted job records |
+| `FEEDBACK_PATH` | `<cache>/feedback.jsonl` | Preference samples |
+| `FEEDBACK_MIN_SAMPLES` | `40` | Samples needed before learned ranking kicks in |
+| `VISION_AB_COMPARE` | off | Run Gemini and GPT-4o analysis on every job and write a comparison report |
 
-```bash
-docker build -t keemography .
-docker run -p 8000:8000 -e OPENAI_API_KEY=sk-... keemography
-```
-
-Open `http://localhost:8000`. The React build is served statically by FastAPI.
-
-## Railway Deploy
-
-1. Connect the repo to a Railway project.
-2. Set `OPENAI_API_KEY` in the Railway environment variables panel.
-3. Railway detects the `Dockerfile` and builds automatically. The `$PORT` variable is injected at runtime.
-
-## How to Use
-
-1. **Step 1 — Clips**: upload MP4 / MOV / AVI / MKV files or paste direct video URLs (Google Drive and Dropbox links are auto-converted).
-2. **Step 2 — Settings**: write your storyline prompt, choose tone, target duration, transition length, and optionally upload a music track. Expand keyword filters to prioritize or exclude specific content.
-3. **Step 3 — Generate**: review the summary and click **Generate Video**. A progress bar with stage pills (Upload → Transcribe → Analyze → Render → Done) updates in real time via SSE. When done, preview and download the MP4.
-
-## Background Music Assets
-
-Default per-tone soundtracks are loaded from `backend/music/`. The render still works without them — it just skips the background music layer.
-
-Expected filenames: `cinematic.mp3`, `energetic.mp3`, `sentimental.mp3`, `epic.mp3`, `calm.mp3`.
-
-## API Reference
+## API reference
 
 | Method | Path | Description |
 |---|---|---|
-| `POST` | `/api/upload` | Upload video clips (multipart) |
-| `POST` | `/api/upload-music` | Upload and analyze a music track |
+| `POST` | `/api/upload/chunk`, `/api/upload/finalize` | Chunked clip upload |
+| `POST` | `/api/upload/music` | Upload music; returns analysis with suggested trim and drops |
 | `POST` | `/api/fetch-url` | Download a clip from a URL |
-| `POST` | `/api/generate` | Start a render job; returns `job_id` |
-| `GET` | `/api/status/{job_id}` | Poll job status and clip analysis |
-| `GET` | `/api/events/{job_id}` | SSE stream of progress events |
-| `GET` | `/api/download/{job_id}` | Download the finished MP4 |
-| `GET` | `/api/health` | Health check |
+| `POST` | `/api/generate` | Start a job. New fields: `storyboard`, `review_pass`, `aspect` |
+| `GET` | `/api/plan/{job_id}` | Storyboard: plan cards, unused pool, title, revision notes |
+| `GET` | `/api/thumb/{job_id}/{ref}` | JPEG still for a plan/pool item |
+| `POST` | `/api/revise/{job_id}` | `{items:[{ref, locked}], instruction}` → revised plan |
+| `POST` | `/api/render/{job_id}` | `{items, title, review_pass}` → render the edited plan |
+| `POST` | `/api/feedback/{job_id}` | `{rating: "up" \| "down"}` |
+| `GET` | `/api/status/{job_id}` | Status, analysis, review critique |
+| `GET` | `/api/events/{job_id}` | SSE progress; ends on `done`, `error` or `planned` |
+| `GET` | `/api/download/{job_id}` | Finished MP4 |
+| `DELETE` | `/api/job/{job_id}` | Delete a job and its files |
+| `GET` | `/api/health` | Keys present, transcriber, feedback stats |
+
+Plan items are referenced as `c7` (clip 7's best window) or `c7.m1` (moment 1 of clip 7). Clients never send file paths.
 
 ## Troubleshooting
 
 | Symptom | Fix |
 |---|---|
-| `Missing API key` | Set `OPENAI_API_KEY` in `.env` or the Railway secrets panel. |
+| Every clip analysed by "GPT4V", never Gemini | Check `GOOGLE_API_KEY`, and that `GEMINI_MODEL` is a model your key can use. `gemini-2.5-flash` is closed to new users. |
+| `insufficient_quota` / `credit_balance_exhausted` in logs | The OpenAI account has no credits. Whisper, embeddings and the arc pass fail and the edit falls back to heuristics. |
+| Analysis re-runs on regenerate | Check `ANALYSIS_CACHE` isn't `0` and the cache dir is writable. |
 | `No usable clips` | Verify files are valid video, not zero-byte, and not corrupted. |
-| URL fetch fails | The link must be directly downloadable and publicly accessible. |
-| Slow on first run | Pip may bootstrap missing packages at startup; subsequent runs are faster. |
-| 4K xfade artifacts | Check FFmpeg version ≥ 5.0; the pipeline normalizes timebase before concat. |
+| Title card missing | MoviePy needs a usable font (`Arial-Bold`); the render continues without it. |
+| 4K xfade artifacts | FFmpeg ≥ 5.0; the pipeline normalizes timebase before chaining. |
 
-## Security Notes
+## Security notes
 
-- Never commit `.env` or API keys.
-- Uploaded files are stored in a server-side temp directory and swept after job completion.
-- URL downloads should only reference trusted, publicly accessible sources.
-- Rotate your OpenAI key if it is ever exposed.
+- Never commit `.env` or API keys. Job records on disk never contain API keys.
+- Generation only reads files the server created in its temp dir; storyboard requests reference clips by ref, never by path.
+- Uploaded files are swept two hours after their job is evicted.

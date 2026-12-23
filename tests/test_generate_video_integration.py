@@ -155,3 +155,76 @@ def test_arc_metadata_picks_transition_and_weight(make_clip):
     )
     assert os.path.exists(out)
     os.remove(out)
+
+
+def test_vertical_reframe_from_landscape(make_clip):
+    a = make_clip("a.mp4", 1280, 720, duration=2.0, freq=440)
+    b = make_clip("b.mp4", 1280, 720, duration=2.0, freq=660)
+    report = {}
+    out = generate_video(
+        clip_paths=[a, b], storyline="vertical", tone="Cinematic", target_duration_sec=3,
+        show_opening_card=False, aspect="9:16",
+        clip_metadata={a: {"face_center": [0.8, 0.5]}}, report_out=report,
+    )
+    try:
+        w, h = probe_size(out)
+        assert h > w
+        assert report["canvas"][1] > report["canvas"][0]
+    finally:
+        os.remove(out)
+
+
+def test_plan_entries_can_reuse_one_clip_as_two_moments(make_clip, capsys):
+    long_clip = make_clip("long.mp4", 640, 360, duration=8.0, freq=440)
+    other = make_clip("other.mp4", 640, 360, duration=3.0, freq=660)
+    plan = [
+        {"path": long_clip, "id": "c0.m0", "trim_start_sec": 0.0, "trim_end_sec": 2.5},
+        {"path": other, "id": "c1"},
+        {"path": long_clip, "id": "c0.m1", "trim_start_sec": 5.0, "trim_end_sec": 7.5},
+    ]
+    report = {}
+    out = generate_video([e["path"] for e in plan], "moments", tone="Cinematic",
+                         target_duration_sec=6, show_opening_card=False,
+                         plan_entries=plan, report_out=report)
+    try:
+        tl = report["timeline"]
+        assert [t["entry_id"] for t in tl] == ["c0.m0", "c1", "c0.m1"]
+        assert tl[2]["source_start"] >= 4.0          # second moment comes from later in the source
+        assert all(t == "cut" for t in report["transitions"])  # hard cuts by default
+        assert "hard cuts" in capsys.readouterr().out
+    finally:
+        os.remove(out)
+
+
+def test_draft_render_is_small(make_clip):
+    a = make_clip("a.mp4", 1920, 1080, duration=2.0)
+    b = make_clip("b.mp4", 1920, 1080, duration=2.0, freq=660)
+    out = generate_video([a, b], "draft", target_duration_sec=3, show_opening_card=False, draft=True)
+    try:
+        w, h = probe_size(out)
+        assert max(w, h) <= 640
+    finally:
+        os.remove(out)
+
+
+def test_speech_safe_trim_and_j_cut(make_clip, capsys):
+    a = make_clip("a.mp4", 640, 360, duration=6.0, freq=440)
+    b = make_clip("b.mp4", 640, 360, duration=6.0, freq=660)
+    quiet = {"segments": [], "words": []}
+    # b's speaker says "hey." just before b's planned in-point
+    hey = {"segments": [{"start": 2.7, "end": 2.95, "text": "hey."}],
+           "words": [{"start": 2.7, "end": 2.95, "word": "hey."}]}
+    plan = [
+        {"path": a, "id": "c0", "trim_start_sec": 0.5, "trim_end_sec": 2.5, "speech": quiet},
+        {"path": b, "id": "c1", "trim_start_sec": 3.0, "trim_end_sec": 5.0, "speech": hey},
+    ]
+    report = {}
+    out = generate_video([a, b], "speech", target_duration_sec=4, show_opening_card=False,
+                         mix_original_audio=True, plan_entries=plan, report_out=report)
+    try:
+        logs = capsys.readouterr().out
+        assert "[SPEECH]" in logs       # b's in-point snapped to the sentence edge
+        assert "J-cut" in logs          # "hey." pre-laps under the outgoing shot
+        assert mean_volume_db(out) > -40.0
+    finally:
+        os.remove(out)
