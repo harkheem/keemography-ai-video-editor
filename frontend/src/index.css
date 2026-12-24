@@ -1,16 +1,16 @@
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&display=swap');
-
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
 
 :root {
-  --red: #e63939;
-  --red-dark: #b52828;
+  color-scheme: dark;
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
 }
 
 * {
   box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
 }
 
 html,
@@ -18,23 +18,78 @@ body,
 #root {
   margin: 0;
   padding: 0;
-  background: #080808;
-  color: #e8e8e8;
-  font-family: 'Inter', system-ui, sans-serif;
+  background: #08080a;
+  color: #f4f4f5;
+  font-family: 'Inter', system-ui, -apple-system, sans-serif;
+  font-feature-settings: 'cv11', 'ss01';
   min-height: 100vh;
+  -webkit-text-size-adjust: 100%;
+  -webkit-font-smoothing: antialiased;
 }
 
-/* Scrollbar */
-::-webkit-scrollbar { width: 6px; }
-::-webkit-scrollbar-track { background: #0d0d0d; }
-::-webkit-scrollbar-thumb { background: #2a2a2a; border-radius: 3px; }
-::-webkit-scrollbar-thumb:hover { background: #3a3a3a; }
+/* Numbers that change (times, percents) keep the same width. */
+.num { font-variant-numeric: tabular-nums; }
 
-/* Transition smooth for all interactive */
-button, input, select, textarea { transition: all 0.15s ease; }
+.pt-safe { padding-top: var(--safe-top); }
+.pb-safe { padding-bottom: calc(var(--safe-bottom) + 12px); }
+
+/* Scrollbar */
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: #2c2c34; border-radius: 3px; }
+
+.no-scrollbar { scrollbar-width: none; }
+.no-scrollbar::-webkit-scrollbar { display: none; }
+
+button, input, select, textarea {
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease,
+    box-shadow 0.15s ease, transform 0.1s ease, opacity 0.15s ease;
+}
+button { touch-action: manipulation; }
 
 /* File input hidden */
 input[type='file'] { display: none; }
+
+/* Range sliders */
+input[type='range'] {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 28px;
+  background: transparent;
+  cursor: pointer;
+}
+input[type='range']::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 999px;
+  background: linear-gradient(to right, #e63939 var(--fill, 0%), #2c2c34 var(--fill, 0%));
+}
+input[type='range']::-moz-range-track {
+  height: 4px;
+  border-radius: 999px;
+  background: #2c2c34;
+}
+input[type='range']::-moz-range-progress {
+  height: 4px;
+  border-radius: 999px;
+  background: #e63939;
+}
+input[type='range']::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 22px;
+  height: 22px;
+  margin-top: -9px;
+  border-radius: 999px;
+  background: #fff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
+}
+input[type='range']::-moz-range-thumb {
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: 999px;
+  background: #fff;
+}
 
 /* Progress bar animation */
 @keyframes shimmer {
@@ -43,12 +98,7 @@ input[type='file'] { display: none; }
 }
 
 .progress-shimmer {
-  background: linear-gradient(90deg, #b52828 0%, #e63939 45%, #ff6b6b 55%, #e63939 75%, #b52828 100%);
+  background: linear-gradient(90deg, #b52828 0%, #e63939 45%, #ff7b7b 55%, #e63939 75%, #b52828 100%);
   background-size: 200% 100%;
   animation: shimmer 2s infinite linear;
-}
-
-/* Stage pill transitions */
-.pill-transition {
-  transition: background 0.3s, border-color 0.3s, color 0.3s, box-shadow 0.3s;
 }

@@ -22,56 +22,206 @@ function fmtBytes(b) {
   return `${(b / (1024 * 1024)).toFixed(1)} MB`
 }
 
-function Label({ children }) {
-  return (
-    <p className="text-[0.62rem] font-bold tracking-[0.22em] uppercase text-[#e63939] mb-1">
-      {children}
-    </p>
-  )
+function fmtTime(sec) {
+  if (sec == null || isNaN(sec)) return '0:00'
+  const s = Math.round(sec)
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
 }
 
-function SecTitle({ children }) {
-  return (
-    <p className="text-[0.97rem] font-bold text-white mb-3">{children}</p>
-  )
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+// Uploaded clips often come back as long random file names. Show something
+// a person can read instead, and keep a short id so clips can still be told apart.
+function prettyName(name) {
+  const raw = String(name || '')
+  const stem = raw.replace(/\.[a-z0-9]{2,5}$/i, '')
+  if (UUID_RE.test(stem)) return { title: 'Untitled clip', tag: stem.slice(0, 6) }
+  return { title: stem || 'Clip', tag: '' }
 }
 
-function Divider() {
-  return <hr className="border-none border-t border-[#181818] my-5" />
+// Pull the readable sentence out of raw API errors like
+// "Revision failed: RateLimitError(... 'message': 'You have no credits...' ...)"
+function friendlyError(msg) {
+  const text = String(msg || '')
+  const m = text.match(/['"]message['"]\s*:\s*['"]([^'"]+)['"]/)
+  if (!m) return { short: text, raw: '' }
+  const prefix = text.split(':')[0]
+  const short = prefix && prefix.length < 40 ? `${prefix}: ${m[1]}` : m[1]
+  return { short, raw: text }
 }
 
-function Panel({ children, className = '' }) {
+const looksLikeError = (s) => /\b(fail|failed|error|exception)\b/i.test(String(s || ''))
+
+// ─── icons ────────────────────────────────────────────────────────────────────
+
+const ICONS = {
+  up: <path d="M6 15l6-6 6 6" />,
+  down: <path d="M6 9l6 6 6-6" />,
+  left: <path d="M15 18l-6-6 6-6" />,
+  right: <path d="M9 6l6 6-6 6" />,
+  x: <path d="M6 6l12 12M18 6L6 18" />,
+  plus: <path d="M12 5v14M5 12h14" />,
+  check: <path d="M5 12.5l4.5 4.5L19 7.5" />,
+  lock: (
+    <>
+      <rect x="5" y="11" width="14" height="9" rx="2" />
+      <path d="M8 11V8a4 4 0 018 0v3" />
+    </>
+  ),
+  unlock: (
+    <>
+      <rect x="5" y="11" width="14" height="9" rx="2" />
+      <path d="M8 11V8a4 4 0 017.5-1.9" />
+    </>
+  ),
+  trash: <path d="M4 7h16M9 7V4.5h6V7M6.5 7l1 12.5h9l1-12.5" />,
+  upload: <path d="M12 16V4M7 9l5-5 5 5M4 16v3a1 1 0 001 1h14a1 1 0 001-1v-3" />,
+  download: <path d="M12 4v12M7 11l5 5 5-5M4 20h16" />,
+  link: <path d="M10 14a4 4 0 005.7 0l3-3a4 4 0 00-5.7-5.7l-1 1M14 10a4 4 0 00-5.7 0l-3 3a4 4 0 005.7 5.7l1-1" />,
+  music: (
+    <>
+      <path d="M9 18V5l11-2v13" />
+      <circle cx="6.5" cy="18" r="2.5" />
+      <circle cx="17.5" cy="16" r="2.5" />
+    </>
+  ),
+  film: (
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <path d="M7 4v16M17 4v16M3 9h4M3 15h4M17 9h4M17 15h4" />
+    </>
+  ),
+  sparkle: <path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3zM19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16z" />,
+  play: <path d="M7 4.5v15l12-7.5-12-7.5z" />,
+  refresh: <path d="M20 11a8 8 0 10-2.3 5.7M20 5v6h-6" />,
+  edit: <path d="M4 20h4L19 9l-4-4L4 16v4zM14 6l4 4" />,
+  search: (
+    <>
+      <circle cx="11" cy="11" r="6.5" />
+      <path d="M16 16l4 4" />
+    </>
+  ),
+  key: (
+    <>
+      <circle cx="8" cy="15" r="4" />
+      <path d="M11 12l9-9M17 6l3 3" />
+    </>
+  ),
+  thumbUp: <path d="M7 10v10H4V10h3zm0 0l4-7a2 2 0 012 2.5L12.5 9H19a2 2 0 012 2.3l-1.2 7A2 2 0 0117.8 20H7" />,
+  thumbDown: <path d="M17 14V4h3v10h-3zm0 0l-4 7a2 2 0 01-2-2.5l.5-3.5H5a2 2 0 01-2-2.3l1.2-7A2 2 0 016.2 4H17" />,
+  alert: <path d="M12 8v5M12 16.5v.5M10.3 3.9L2.4 18a2 2 0 001.7 3h15.8a2 2 0 001.7-3L13.7 3.9a2 2 0 00-3.4 0z" />,
+}
+
+function Icon({ name, className = 'w-5 h-5', strokeWidth = 2 }) {
   return (
-    <div
-      className={`bg-white/[0.026] border border-white/[0.07] rounded-2xl p-5 mb-3 ${className}`}
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={strokeWidth}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
     >
-      {children}
+      {ICONS[name]}
+    </svg>
+  )
+}
+
+// ─── building blocks ──────────────────────────────────────────────────────────
+
+function SectionHead({ title, hint, right }) {
+  return (
+    <div className="flex items-start justify-between gap-3 mb-4">
+      <div className="min-w-0">
+        <h2 className="text-[1.05rem] font-semibold text-fg leading-tight">{title}</h2>
+        {hint && <p className="text-[0.8rem] text-fg-subtle mt-1 leading-snug">{hint}</p>}
+      </div>
+      {right}
     </div>
   )
 }
 
-function Btn({ onClick, disabled, primary, danger, children, className = '' }) {
-  let base =
-    'px-4 py-2 rounded-xl font-semibold text-sm border transition-all cursor-pointer select-none '
+function Divider() {
+  return <div className="h-px bg-white/[0.06] my-5" />
+}
+
+function Panel({ children, className = '' }) {
+  return (
+    <section
+      className={`bg-ink-850 border border-white/[0.06] rounded-[20px] p-4 sm:p-5 mb-3 shadow-card ${className}`}
+    >
+      {children}
+    </section>
+  )
+}
+
+function Btn({ onClick, disabled, primary, danger, ghost, size = 'md', icon, children, className = '', title }) {
+  const sizes = {
+    sm: 'min-h-[36px] px-3 text-[0.8rem] rounded-xl gap-1.5',
+    md: 'min-h-[44px] px-4 text-[0.9rem] rounded-2xl gap-2',
+    lg: 'min-h-[54px] px-5 text-[1rem] rounded-2xl gap-2',
+  }
+  let look
   if (primary)
-    base +=
-      'bg-gradient-to-br from-[#b52828] to-[#e63939] border-transparent text-white font-extrabold text-[1.05rem] shadow-[0_4px_22px_rgba(230,57,57,0.38)] hover:shadow-[0_6px_30px_rgba(230,57,57,0.58)] active:scale-95 '
+    look =
+      'bg-brand text-white font-semibold shadow-brand hover:bg-brand-hover active:scale-[0.98] border border-white/10'
   else if (danger)
-    base +=
-      'bg-transparent border-[#3a1010] text-[#e63939] hover:bg-[#1a0808] hover:border-[#e63939] '
+    look = 'bg-transparent border border-brand/40 text-brand-soft hover:bg-brand-tint'
+  else if (ghost)
+    look = 'bg-transparent border border-transparent text-fg-muted hover:text-fg hover:bg-white/[0.04]'
   else
-    base +=
-      'bg-[#111] border-[#252525] text-[#ddd] hover:border-[#e63939] hover:text-white hover:bg-[#1a0808] '
+    look =
+      'bg-ink-700 border border-white/[0.06] text-fg font-medium hover:bg-ink-600 active:scale-[0.98]'
   return (
     <button
       onClick={onClick}
       disabled={disabled}
-      className={base + (disabled ? 'opacity-40 cursor-not-allowed ' : '') + className}
+      title={title}
+      className={
+        'inline-flex items-center justify-center select-none cursor-pointer ' +
+        sizes[size] +
+        ' ' +
+        look +
+        (disabled ? ' opacity-40 cursor-not-allowed shadow-none active:scale-100' : '') +
+        ' ' +
+        className
+      }
     >
+      {icon && <Icon name={icon} className={size === 'sm' ? 'w-4 h-4' : 'w-[18px] h-[18px]'} />}
       {children}
     </button>
   )
 }
+
+// Square icon-only button with a full 40px touch area.
+function IconBtn({ name, onClick, disabled, title, active, tone = 'neutral' }) {
+  const tones = {
+    neutral: active ? 'text-fg bg-white/[0.08]' : 'text-fg-muted hover:text-fg hover:bg-white/[0.06]',
+    gold: active ? 'text-amber-300 bg-amber-400/10' : 'text-fg-subtle hover:text-amber-300 hover:bg-amber-400/10',
+    red: 'text-fg-subtle hover:text-brand-soft hover:bg-brand-tint',
+  }
+  return (
+    <button
+      onClick={onClick}
+      disabled={disabled}
+      title={title}
+      aria-label={title}
+      className={
+        'w-10 h-10 rounded-xl inline-flex items-center justify-center disabled:opacity-25 disabled:pointer-events-none ' +
+        tones[tone]
+      }
+    >
+      <Icon name={name} className="w-[18px] h-[18px]" />
+    </button>
+  )
+}
+
+// Inputs use 16px text so iPhone Safari doesn't zoom in when you tap them.
+const fieldCls =
+  'w-full bg-ink-900 border border-white/[0.08] rounded-2xl px-3.5 py-3 text-base text-fg ' +
+  'placeholder-fg-faint focus:outline-none focus:border-brand/70 focus:ring-4 focus:ring-brand/15'
 
 function Input({ value, onChange, placeholder, type = 'text', className = '' }) {
   return (
@@ -80,11 +230,7 @@ function Input({ value, onChange, placeholder, type = 'text', className = '' }) 
       value={value}
       onChange={onChange}
       placeholder={placeholder}
-      className={
-        'w-full bg-[#0d0d0d] border border-[#242424] rounded-xl px-3 py-2 text-[0.9rem] text-[#f0f0f0] ' +
-        'placeholder-[#3c3c3c] focus:outline-none focus:border-[#e63939] focus:ring-1 focus:ring-[#e63939]/20 ' +
-        className
-      }
+      className={fieldCls + ' ' + className}
     />
   )
 }
@@ -96,13 +242,117 @@ function Textarea({ value, onChange, placeholder, rows = 4 }) {
       value={value}
       onChange={onChange}
       placeholder={placeholder}
-      className={
-        'w-full bg-[#0d0d0d] border border-[#242424] rounded-xl px-3 py-2 text-[0.9rem] text-[#f0f0f0] ' +
-        'placeholder-[#3c3c3c] focus:outline-none focus:border-[#e63939] focus:ring-1 focus:ring-[#e63939]/20 ' +
-        'resize-none'
-      }
+      className={fieldCls + ' resize-none leading-relaxed'}
     />
   )
+}
+
+function Range({ min, max, step, value, onChange }) {
+  const pct = max > min ? ((value - min) / (max - min)) * 100 : 0
+  return (
+    <input
+      type="range"
+      min={min}
+      max={max}
+      step={step}
+      value={value}
+      onChange={onChange}
+      style={{ '--fill': `${Math.min(100, Math.max(0, pct))}%` }}
+    />
+  )
+}
+
+function Chip({ active, onClick, children, title }) {
+  return (
+    <button
+      onClick={onClick}
+      title={title}
+      className={
+        'min-h-[38px] px-4 rounded-full text-[0.85rem] font-medium border whitespace-nowrap ' +
+        (active
+          ? 'bg-fg text-ink-950 border-fg'
+          : 'bg-ink-800 border-white/[0.07] text-fg-muted hover:text-fg hover:border-white/20')
+      }
+    >
+      {children}
+    </button>
+  )
+}
+
+function ErrorBox({ message, className = '' }) {
+  const { short, raw } = friendlyError(message)
+  return (
+    <div className={`flex gap-2.5 rounded-2xl border border-brand/30 bg-brand/[0.08] px-3.5 py-3 ${className}`}>
+      <Icon name="alert" className="w-[18px] h-[18px] text-brand-soft flex-shrink-0 mt-0.5" />
+      <div className="min-w-0 flex-1">
+        <p className="text-[0.85rem] text-[#ffc9c9] leading-snug break-words">{short}</p>
+        {raw && (
+          <details className="mt-1.5">
+            <summary className="text-[0.72rem] text-fg-subtle cursor-pointer select-none">Technical details</summary>
+            <p className="text-[0.7rem] text-fg-faint mt-1 break-all font-mono leading-snug">{raw}</p>
+          </details>
+        )}
+      </div>
+    </div>
+  )
+}
+
+function SuccessNote({ children, className = '' }) {
+  return (
+    <div className={`flex gap-2.5 rounded-2xl border border-emerald-400/20 bg-emerald-400/[0.07] px-3.5 py-3 ${className}`}>
+      <Icon name="check" className="w-[18px] h-[18px] text-emerald-300 flex-shrink-0 mt-0.5" />
+      <p className="text-[0.85rem] text-emerald-100/90 leading-snug break-words">{children}</p>
+    </div>
+  )
+}
+
+// Bottom bar that keeps the main action within thumb reach on a phone.
+function ActionBar({ children }) {
+  return (
+    <div className="fixed inset-x-0 bottom-0 z-30 pointer-events-none">
+      <div className="h-6 bg-gradient-to-t from-ink-950 to-transparent" />
+      <div className="bg-ink-950/95 backdrop-blur-xl border-t border-white/[0.06] pointer-events-auto pb-safe">
+        <div className="max-w-[640px] mx-auto px-4 pt-3">{children}</div>
+      </div>
+    </div>
+  )
+}
+
+function ListRow({ title, hint, right, onClick }) {
+  return (
+    <button
+      onClick={onClick}
+      className="w-full flex items-center gap-3 min-h-[56px] py-2.5 text-left select-none"
+    >
+      <div className="flex-1 min-w-0">
+        <p className="text-[0.92rem] text-fg">{title}</p>
+        {hint && <p className="text-[0.75rem] text-fg-subtle mt-0.5 leading-snug">{hint}</p>}
+      </div>
+      {right}
+    </button>
+  )
+}
+
+function Switch({ value }) {
+  return (
+    <span
+      className={
+        'w-[46px] h-7 rounded-full relative flex-shrink-0 transition-colors ' +
+        (value ? 'bg-brand' : 'bg-ink-600')
+      }
+    >
+      <span
+        className={
+          'absolute top-[3px] left-[3px] w-[22px] h-[22px] bg-white rounded-full shadow-md transition-transform ' +
+          (value ? 'translate-x-[18px]' : 'translate-x-0')
+        }
+      />
+    </span>
+  )
+}
+
+function Toggle({ label, hint, value, onChange }) {
+  return <ListRow title={label} hint={hint} onClick={() => onChange(!value)} right={<Switch value={value} />} />
 }
 
 // ─── Upload drop zone ────────────────────────────────────────────────────────
@@ -185,8 +435,10 @@ function UploadZone({ clips, onAdd, onRemove }) {
         onDragLeave={() => setDragging(false)}
         onDrop={(e) => { e.preventDefault(); setDragging(false); stageFiles(e.dataTransfer.files) }}
         className={
-          'border-2 border-dashed rounded-2xl p-6 text-center cursor-pointer transition-all ' +
-          (dragging ? 'border-[#e63939] bg-[#1a0808]' : 'border-[#252525] bg-[#0a0a0a] hover:border-[#e63939]/60')
+          'rounded-[18px] border border-dashed px-5 py-7 text-center cursor-pointer ' +
+          (dragging
+            ? 'border-brand bg-brand-tint'
+            : 'border-white/[0.12] bg-ink-900 hover:border-white/25 active:bg-ink-800')
         }
       >
         {/* Specific MIME types let iOS match files without triggering transcoding.
@@ -200,83 +452,78 @@ function UploadZone({ clips, onAdd, onRemove }) {
           className="hidden"
         />
         {uploading ? (
-          <div className="space-y-2">
-            <div className="flex justify-between text-xs text-[#888] mb-1">
-              <span>Uploading… {uploadPct}%</span>
-              <span>{uploadTotal > 0 ? `${fmtBytes(uploadLoaded)} / ${fmtBytes(uploadTotal)}` : ''}</span>
+          <div className="text-left">
+            <div className="flex justify-between items-baseline mb-2">
+              <span className="text-[0.9rem] text-fg font-medium">Uploading</span>
+              <span className="num text-[0.9rem] text-fg font-semibold">{uploadPct}%</span>
             </div>
-            <div className="w-full h-2 bg-[#1a1a1a] rounded-full overflow-hidden">
+            <div className="w-full h-1.5 bg-ink-600 rounded-full overflow-hidden">
               <div
-                className="h-full bg-gradient-to-r from-[#b52828] to-[#e63939] rounded-full transition-all duration-200"
+                className="h-full bg-brand rounded-full transition-all duration-200"
                 style={{ width: `${uploadPct}%` }}
               />
             </div>
+            <p className="num text-[0.75rem] text-fg-subtle mt-2">
+              {uploadTotal > 0 ? `${fmtBytes(uploadLoaded)} of ${fmtBytes(uploadTotal)}` : 'Starting…'}
+            </p>
           </div>
         ) : reading ? (
-          <p className="text-[#888] text-sm animate-pulse">Reading files…</p>
+          <p className="text-fg-muted text-[0.9rem] animate-pulse py-3">Reading files…</p>
         ) : (
           <>
-            <p className="text-[#555] text-sm mb-1">
-              {pending.length > 0
-                ? <span className="text-[#aaa]">Tap to add more clips</span>
-                : <><span className="text-[#e63939]">Tap to select clips</span> or drag & drop</>}
+            <div className="w-12 h-12 mx-auto mb-3 rounded-2xl bg-brand-tint text-brand-soft flex items-center justify-center">
+              <Icon name="upload" className="w-6 h-6" />
+            </div>
+            <p className="text-[0.95rem] text-fg font-medium">
+              {pending.length > 0 ? 'Add more clips' : 'Choose clips'}
             </p>
-            <p className="text-[#333] text-xs">MP4 / MOV / AVI / MKV · no size limit</p>
+            <p className="text-[0.78rem] text-fg-subtle mt-1">MP4, MOV, AVI or MKV · any size</p>
           </>
         )}
       </div>
 
-      {error && <p className="text-[#e63939] text-xs mt-2">{error}</p>}
+      {error && <ErrorBox message={error} className="mt-3" />}
 
       {/* Staged (not yet uploaded) files */}
       {pending.length > 0 && !uploading && (
-        <div className="mt-3">
-          <p className="text-[0.72rem] text-[#555] mb-1.5 uppercase tracking-wide font-bold">
-            Ready to upload · {pending.length} file{pending.length > 1 ? 's' : ''} · {fmtBytes(pending.reduce((s, f) => s + f.size, 0))}
-          </p>
-          <div className="space-y-1.5 mb-3">
+        <div className="mt-4">
+          <div className="flex items-baseline justify-between mb-2">
+            <p className="text-[0.8rem] text-fg-muted font-medium">Ready to upload</p>
+            <p className="num text-[0.75rem] text-fg-subtle">
+              {pending.length} file{pending.length > 1 ? 's' : ''} · {fmtBytes(pending.reduce((s, f) => s + f.size, 0))}
+            </p>
+          </div>
+          <div className="rounded-2xl bg-ink-900 border border-white/[0.06] divide-y divide-white/[0.05] mb-3">
             {pending.map((f, i) => (
-              <div key={i} className="flex items-center gap-2 bg-[#0d0d0d] border border-[#252525] rounded-xl px-3 py-2">
-                <span className="text-[0.72rem] bg-[#101a10] text-[#4caf50] border border-[#1a3a1a] rounded px-1.5 py-0.5 uppercase tracking-wide font-bold flex-shrink-0">
-                  STAGED
-                </span>
-                <span className="text-[0.82rem] text-[#ccc] flex-1 truncate">{f.name}</span>
-                <span className="text-[0.72rem] text-[#555] flex-shrink-0">{fmtBytes(f.size)}</span>
-                <button
-                  onClick={() => setPending((prev) => prev.filter((_, j) => j !== i))}
-                  className="text-[#333] hover:text-[#e63939] text-xs leading-none ml-1 flex-shrink-0"
-                  title="Remove"
-                >✕</button>
+              <div key={i} className="flex items-center gap-3 pl-3.5 pr-1 min-h-[52px]">
+                <span className="w-2 h-2 rounded-full bg-amber-400 flex-shrink-0" />
+                <span className="text-[0.85rem] text-fg flex-1 truncate">{f.name}</span>
+                <span className="num text-[0.75rem] text-fg-subtle flex-shrink-0">{fmtBytes(f.size)}</span>
+                <IconBtn name="x" tone="red" title="Remove" onClick={() => setPending((prev) => prev.filter((_, j) => j !== i))} />
               </div>
             ))}
           </div>
-          <Btn primary onClick={startUpload} className="w-full justify-center">
+          <Btn primary icon="upload" onClick={startUpload} className="w-full">
             Upload {pending.length} clip{pending.length > 1 ? 's' : ''}
           </Btn>
         </div>
       )}
 
       {clips.length > 0 && (
-        <div className="mt-3 space-y-1.5">
-          {clips.map((c, i) => (
-            <div
-              key={i}
-              className="flex items-center gap-2 bg-[#0d0d0d] border border-[#1c1c1c] rounded-xl px-3 py-2"
-            >
-              <span className="text-[0.72rem] bg-[#1a0808] text-[#e63939] border border-[#3a1212] rounded px-1.5 py-0.5 uppercase tracking-wide font-bold flex-shrink-0">
-                CLIP
-              </span>
-              <span className="text-[0.82rem] text-[#ccc] flex-1 truncate">{c.name}</span>
-              <span className="text-[0.72rem] text-[#555] flex-shrink-0">{fmtBytes(c.size)}</span>
-              <button
-                onClick={() => onRemove(i)}
-                className="text-[#333] hover:text-[#e63939] text-xs leading-none ml-1 flex-shrink-0"
-                title="Remove"
-              >
-                ✕
-              </button>
-            </div>
-          ))}
+        <div className="mt-4">
+          <p className="text-[0.8rem] text-fg-muted font-medium mb-2">
+            Uploaded · <span className="num">{clips.length}</span>
+          </p>
+          <div className="rounded-2xl bg-ink-900 border border-white/[0.06] divide-y divide-white/[0.05]">
+            {clips.map((c, i) => (
+              <div key={i} className="flex items-center gap-3 pl-3.5 pr-1 min-h-[52px]">
+                <Icon name="check" className="w-4 h-4 text-emerald-400 flex-shrink-0" />
+                <span className="text-[0.85rem] text-fg flex-1 truncate">{c.name}</span>
+                <span className="num text-[0.75rem] text-fg-subtle flex-shrink-0">{fmtBytes(c.size)}</span>
+                <IconBtn name="x" tone="red" title="Remove" onClick={() => onRemove(i)} />
+              </div>
+            ))}
+          </div>
         </div>
       )}
     </div>
@@ -322,14 +569,15 @@ function UrlFetcher({ onAdd }) {
       <Textarea
         value={raw}
         onChange={(e) => setRaw(e.target.value)}
-        placeholder="https://…/clip1.mp4&#10;https://…/clip2.mp4&#10;Google Drive / Dropbox links auto-converted"
+        placeholder="Paste one link per line. Google Drive and Dropbox links work too."
         rows={3}
       />
-      <div className="flex gap-2 mt-2">
-        <Btn onClick={handleFetch} disabled={fetching || !raw.trim()} className="flex-1">
-          {fetching ? 'Fetching…' : '⬇ Fetch URLs'}
+      <div className="flex gap-2 mt-2.5">
+        <Btn icon="download" onClick={handleFetch} disabled={fetching || !raw.trim()} className="flex-1">
+          {fetching ? 'Fetching…' : 'Fetch links'}
         </Btn>
         <Btn
+          ghost
           onClick={() => {
             setRaw('')
             setMsgs([])
@@ -340,23 +588,25 @@ function UrlFetcher({ onAdd }) {
         </Btn>
       </div>
       {msgs.length > 0 && (
-        <div className="mt-2 space-y-1">
+        <div className="mt-3 space-y-1.5">
           {msgs.map((m, i) => (
             <p
               key={i}
               className={
-                'text-xs truncate ' +
+                'text-[0.8rem] truncate flex items-center gap-1.5 ' +
                 (m.status === 'ok'
-                  ? 'text-green-400'
+                  ? 'text-emerald-300'
                   : m.status === 'error'
-                  ? 'text-[#e63939]'
-                  : 'text-[#888]')
+                  ? 'text-brand-soft'
+                  : 'text-fg-subtle')
               }
             >
-              {m.status === 'ok' && '✓ '}
-              {m.status === 'error' && '✗ '}
-              {m.status === 'fetching' && '⏳ '}
-              {m.status === 'ok' ? m.name : m.status === 'error' ? m.error : m.url.slice(0, 60)}
+              {m.status === 'ok' && <Icon name="check" className="w-4 h-4 flex-shrink-0" />}
+              {m.status === 'error' && <Icon name="alert" className="w-4 h-4 flex-shrink-0" />}
+              {m.status === 'fetching' && <span className="w-3 h-3 rounded-full border-2 border-fg-faint border-t-fg animate-spin flex-shrink-0" />}
+              <span className="truncate">
+                {m.status === 'ok' ? m.name : m.status === 'error' ? m.error : m.url.slice(0, 60)}
+              </span>
             </p>
           ))}
         </div>
@@ -366,12 +616,6 @@ function UrlFetcher({ onAdd }) {
 }
 
 // ─── Music upload ─────────────────────────────────────────────────────────────
-
-function fmtTime(sec) {
-  if (sec == null || isNaN(sec)) return '0:00'
-  const s = Math.round(sec)
-  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
-}
 
 function MusicUpload({ musicInfo, musicTrim, targetDuration, onSet, onTrimChange, onClear }) {
   const inputRef = useRef()
@@ -415,76 +659,71 @@ function MusicUpload({ musicInfo, musicTrim, targetDuration, onSet, onTrimChange
       {musicInfo ? (
         <div className="space-y-3">
           {/* File badge */}
-          <div className="flex items-center gap-2 bg-[#0d0d0d] border border-[#1c1c1c] rounded-xl px-3 py-2">
-            <span className="text-green-400 text-sm">♪</span>
-            <span className="text-[0.82rem] text-[#ccc] flex-1 truncate">{musicInfo.name}</span>
-            {duration > 0 && (
-              <span className="text-[0.72rem] text-[#555]">{fmtTime(duration)}</span>
-            )}
-            <span className="text-[0.72rem] text-[#444] mx-1">{fmtBytes(musicInfo.size)}</span>
-            <button onClick={onClear} className="text-[#333] hover:text-[#e63939] text-xs ml-1">✕</button>
+          <div className="flex items-center gap-3 rounded-2xl bg-ink-900 border border-white/[0.06] pl-3 pr-1 min-h-[56px]">
+            <div className="w-9 h-9 rounded-xl bg-violet-400/10 text-violet-300 flex items-center justify-center flex-shrink-0">
+              <Icon name="music" className="w-[18px] h-[18px]" />
+            </div>
+            <div className="flex-1 min-w-0">
+              <p className="text-[0.88rem] text-fg truncate">{musicInfo.name}</p>
+              <p className="num text-[0.72rem] text-fg-subtle">
+                {duration > 0 && `${fmtTime(duration)} · `}{fmtBytes(musicInfo.size)}
+              </p>
+            </div>
+            <IconBtn name="x" tone="red" title="Remove music" onClick={onClear} />
           </div>
 
           {/* AI-powered trim sliders */}
           {showSliders && (
-            <div className="bg-[#0a0a0a] border border-[#1a1a1a] rounded-xl px-3 py-3 space-y-3">
-              <div className="flex justify-between items-center">
-                <p className="text-[0.75rem] text-[#888] font-medium">Trim music</p>
-                <span className={`text-[0.62rem] px-2 py-0.5 rounded-full border font-semibold ${
+            <div className="rounded-2xl bg-ink-900 border border-white/[0.06] px-4 pt-3.5 pb-3">
+              <div className="flex justify-between items-center mb-2">
+                <p className="text-[0.85rem] text-fg font-medium">Trim music</p>
+                <span className={`text-[0.7rem] px-2.5 py-1 rounded-full font-medium ${
                   musicTrim?.aiSuggested
-                    ? 'bg-[#0a1f0a] border-[#1a5c1a] text-[#4caf50]'
-                    : 'bg-[#1a0808] border-[#e63939] text-[#ff7070]'
+                    ? 'bg-emerald-400/10 text-emerald-300'
+                    : 'bg-white/[0.06] text-fg-muted'
                 }`}>
-                  {musicTrim?.aiSuggested ? 'AI Suggested' : 'Custom'}
+                  {musicTrim?.aiSuggested ? 'AI suggested' : 'Custom'}
                 </span>
               </div>
 
               {/* Start slider */}
-              <div>
-                <div className="flex justify-between mb-1">
-                  <span className="text-[0.65rem] text-[#555]">Start</span>
-                  <span className="text-[0.65rem] text-[#aaa]">{fmtTime(trimStart)}</span>
-                </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={Math.max(0, duration - 5)}
-                  step={1}
-                  value={trimStart}
-                  onChange={(e) => onTrimChange({ start: Number(e.target.value), end: trimEnd })}
-                  className="w-full accent-[#e63939] bg-[#252525] rounded-full h-1 cursor-pointer"
-                />
+              <div className="flex justify-between">
+                <span className="text-[0.75rem] text-fg-subtle">Start</span>
+                <span className="num text-[0.75rem] text-fg">{fmtTime(trimStart)}</span>
               </div>
+              <Range
+                min={0}
+                max={Math.max(0, duration - 5)}
+                step={1}
+                value={trimStart}
+                onChange={(e) => onTrimChange({ start: Number(e.target.value), end: trimEnd })}
+              />
 
               {/* End slider */}
-              <div>
-                <div className="flex justify-between mb-1">
-                  <span className="text-[0.65rem] text-[#555]">End</span>
-                  <span className="text-[0.65rem] text-[#aaa]">{fmtTime(trimEnd)}</span>
-                </div>
-                <input
-                  type="range"
-                  min={trimStart + 5}
-                  max={duration}
-                  step={1}
-                  value={trimEnd}
-                  onChange={(e) => onTrimChange({ start: trimStart, end: Number(e.target.value) })}
-                  className="w-full accent-[#e63939] bg-[#252525] rounded-full h-1 cursor-pointer"
-                />
+              <div className="flex justify-between mt-1">
+                <span className="text-[0.75rem] text-fg-subtle">End</span>
+                <span className="num text-[0.75rem] text-fg">{fmtTime(trimEnd)}</span>
               </div>
+              <Range
+                min={trimStart + 5}
+                max={duration}
+                step={1}
+                value={trimEnd}
+                onChange={(e) => onTrimChange({ start: trimStart, end: Number(e.target.value) })}
+              />
 
-              <p className="text-[0.62rem] text-[#444]">
-                Using {fmtTime(trimEnd - trimStart)} of {fmtTime(duration)} track
+              <p className="num text-[0.72rem] text-fg-subtle mt-1">
+                Using {fmtTime(trimEnd - trimStart)} of the {fmtTime(duration)} track
               </p>
             </div>
           )}
         </div>
       ) : (
-        <Btn onClick={() => !uploading && inputRef.current.click()} disabled={uploading}>
-          {uploading ? 'Analyzing…' : '+ Upload MP3 / WAV (optional)'}
+        <Btn icon="music" onClick={() => !uploading && inputRef.current.click()} disabled={uploading} className="w-full">
+          {uploading ? 'Analyzing…' : 'Add a song (MP3 or WAV)'}
         </Btn>
       )}
-      {error && <p className="text-[#e63939] text-xs mt-1">{error}</p>}
+      {error && <ErrorBox message={error} className="mt-3" />}
     </div>
   )
 }
@@ -502,101 +741,90 @@ const ASPECTS = [
 
 function SettingsPanel({ settings, onChange }) {
   const set = (key) => (val) => onChange({ ...settings, [key]: val })
+  const aspectHint = ASPECTS.find((a) => a.value === settings.aspect)?.hint
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-6">
       {/* Tone */}
       <div>
-        <p className="text-[0.78rem] text-[#888] font-medium mb-1.5">Tone</p>
-        <div className="flex flex-wrap gap-2">
+        <p className="text-[0.85rem] text-fg-muted mb-2.5">Tone</p>
+        <div className="flex gap-2 overflow-x-auto no-scrollbar -mx-4 px-4 sm:mx-0 sm:px-0 sm:flex-wrap">
           {TONES.map((t) => (
-            <button
-              key={t}
-              onClick={() => set('tone')(t)}
-              className={
-                'px-3 py-1.5 rounded-full text-xs font-bold border pill-transition ' +
-                (settings.tone === t
-                  ? 'bg-[#1a0808] border-[#e63939] text-[#ff7070] shadow-[0_0_14px_rgba(230,57,57,0.25)]'
-                  : 'bg-[#0e0e0e] border-[#222] text-[#444] hover:border-[#444]')
-              }
-            >
+            <Chip key={t} active={settings.tone === t} onClick={() => set('tone')(t)}>
               {t}
-            </button>
+            </Chip>
           ))}
         </div>
       </div>
 
       {/* Duration slider */}
       <div>
-        <div className="flex justify-between mb-1">
-          <p className="text-[0.78rem] text-[#888] font-medium">Target duration</p>
-          <p className="text-[0.78rem] text-[#aaa]">{settings.targetDuration}s</p>
+        <div className="flex justify-between items-baseline">
+          <p className="text-[0.85rem] text-fg-muted">Length</p>
+          <p className="num text-[0.95rem] text-fg font-semibold">{settings.targetDuration}s</p>
         </div>
-        <input
-          type="range"
+        <Range
           min={15}
           max={180}
           step={5}
           value={settings.targetDuration}
           onChange={(e) => set('targetDuration')(Number(e.target.value))}
-          className="w-full accent-[#e63939] bg-[#252525] rounded-full h-1 cursor-pointer"
         />
-        <div className="flex justify-between mt-0.5">
-          <span className="text-[0.65rem] text-[#444]">15s</span>
-          <span className="text-[0.65rem] text-[#444]">180s</span>
+        <div className="flex justify-between">
+          <span className="text-[0.72rem] text-fg-faint">15s</span>
+          <span className="text-[0.72rem] text-fg-faint">3 min</span>
         </div>
       </div>
 
       {/* Transition slider */}
       <div>
-        <div className="flex justify-between mb-1">
-          <p className="text-[0.78rem] text-[#888] font-medium">Transition length</p>
-          <p className="text-[0.78rem] text-[#aaa]">{settings.transitionDuration.toFixed(2)}s</p>
+        <div className="flex justify-between items-baseline">
+          <p className="text-[0.85rem] text-fg-muted">Transition length</p>
+          <p className="num text-[0.95rem] text-fg font-semibold">{settings.transitionDuration.toFixed(2)}s</p>
         </div>
-        <input
-          type="range"
+        <Range
           min={0.15}
           max={1.5}
           step={0.05}
           value={settings.transitionDuration}
           onChange={(e) => set('transitionDuration')(Number(e.target.value))}
-          className="w-full accent-[#e63939] bg-[#252525] rounded-full h-1 cursor-pointer"
         />
-        <div className="flex justify-between mt-0.5">
-          <span className="text-[0.65rem] text-[#444]">0.15s snappy</span>
-          <span className="text-[0.65rem] text-[#444]">1.5s smooth</span>
+        <div className="flex justify-between">
+          <span className="text-[0.72rem] text-fg-faint">Snappy</span>
+          <span className="text-[0.72rem] text-fg-faint">Smooth</span>
         </div>
       </div>
 
       {/* Aspect ratio */}
       <div>
-        <p className="text-[0.78rem] text-[#888] font-medium mb-1.5">Output shape</p>
-        <div className="flex flex-wrap gap-2">
+        <p className="text-[0.85rem] text-fg-muted mb-2.5">Shape</p>
+        <div className="grid grid-cols-5 gap-1 p-1 rounded-2xl bg-ink-900 border border-white/[0.06]">
           {ASPECTS.map((a) => (
             <button
               key={a.value}
               onClick={() => set('aspect')(a.value)}
               title={a.hint}
               className={
-                'px-3 py-1.5 rounded-full text-xs font-bold border pill-transition ' +
+                'min-h-[40px] rounded-xl text-[0.82rem] font-medium ' +
                 (settings.aspect === a.value
-                  ? 'bg-[#1a0808] border-[#e63939] text-[#ff7070]'
-                  : 'bg-[#0e0e0e] border-[#222] text-[#444] hover:border-[#444]')
+                  ? 'bg-ink-600 text-fg shadow-card'
+                  : 'text-fg-subtle hover:text-fg')
               }
             >
               {a.label}
             </button>
           ))}
         </div>
-        <p className="text-[0.65rem] text-[#444] mt-1">
-          Crops follow detected faces, so subjects stay in frame when reframing.
+        <p className="text-[0.75rem] text-fg-subtle mt-2 leading-snug">
+          {aspectHint}. Crops follow faces, so people stay in frame.
         </p>
       </div>
 
       {/* Toggles */}
-      <div className="flex gap-4">
+      <div className="rounded-2xl bg-ink-900 border border-white/[0.06] px-4 divide-y divide-white/[0.05]">
         <Toggle
           label="Mix original audio"
+          hint="Keep the sound from your clips under the music"
           value={settings.mixOriginalAudio}
           onChange={set('mixOriginalAudio')}
         />
@@ -610,33 +838,16 @@ function SettingsPanel({ settings, onChange }) {
   )
 }
 
-function Toggle({ label, value, onChange }) {
-  return (
-    <button
-      onClick={() => onChange(!value)}
-      className="flex items-center gap-2 text-[0.78rem] text-[#888] select-none"
-    >
-      <span
-        className={
-          'w-9 h-5 rounded-full relative transition-colors ' +
-          (value ? 'bg-[#e63939]' : 'bg-[#2a2a2a]')
-        }
-      >
-        <span
-          className={
-            'absolute top-0.5 w-4 h-4 bg-white rounded-full shadow transition-transform ' +
-            (value ? 'translate-x-4' : 'translate-x-0.5')
-          }
-        />
-      </span>
-      {label}
-    </button>
-  )
-}
-
 // ─── Progress display ─────────────────────────────────────────────────────────
 
 const STAGES = ['Upload', 'Transcribe', 'Analyze', 'Render', 'Done']
+const STAGE_VERB = {
+  Upload: 'Uploading',
+  Transcribe: 'Transcribing',
+  Analyze: 'Analyzing',
+  Render: 'Rendering',
+  Done: 'Finished',
+}
 
 function stageName(progress) {
   if (progress < 12) return 'Upload'
@@ -659,15 +870,47 @@ function ProgressPanel({ progress, message, status, startTime }) {
     return () => clearInterval(id)
   }, [status, startTime])
 
-  const fmtTime = (s) => {
+  const fmtElapsed = (s) => {
     const m = Math.floor(s / 60)
     const sec = s % 60
     return m > 0 ? `${m}m ${sec}s` : `${sec}s`
   }
 
+  if (status === 'error') {
+    return (
+      <Panel>
+        <SectionHead title="Something went wrong" />
+        <ErrorBox message={message} />
+      </Panel>
+    )
+  }
+
   return (
     <Panel>
-      <div className="flex flex-wrap gap-1.5 mb-4">
+      <div className="flex items-end justify-between mb-4">
+        <div>
+          <p className="text-[0.75rem] text-fg-subtle">
+            {STAGE_VERB[current]}
+          </p>
+          <p className="num text-[2.4rem] leading-none font-semibold text-fg mt-1 tracking-tight">
+            {progress}<span className="text-[1.2rem] text-fg-subtle">%</span>
+          </p>
+        </div>
+        {status === 'running' && startTime && (
+          <p className="num text-[0.8rem] text-fg-subtle pb-1">{fmtElapsed(elapsed)}</p>
+        )}
+      </div>
+
+      <div className="h-1.5 bg-ink-600 rounded-full overflow-hidden">
+        <div
+          className={`h-full rounded-full transition-all duration-700 ${
+            progress < 100 ? 'progress-shimmer' : 'bg-emerald-400'
+          }`}
+          style={{ width: `${progress}%` }}
+        />
+      </div>
+
+      <div className="grid grid-cols-5 gap-1 mt-3">
         {STAGES.map((s) => {
           const isDone = STAGES.indexOf(s) < STAGES.indexOf(current)
           const isActive = s === current
@@ -675,12 +918,8 @@ function ProgressPanel({ progress, message, status, startTime }) {
             <span
               key={s}
               className={
-                'text-[0.65rem] font-bold tracking-wide uppercase px-3 py-1 rounded-full border pill-transition ' +
-                (isDone
-                  ? 'bg-[#0a160a] border-[#1a5c1a] text-[#5ed85e]'
-                  : isActive
-                  ? 'bg-[#1a0808] border-[#e63939] text-[#ff7070] shadow-[0_0_12px_rgba(230,57,57,0.2)]'
-                  : 'bg-[#0e0e0e] border-[#222] text-[#444]')
+                'text-[0.66rem] text-center font-medium truncate ' +
+                (isActive ? 'text-fg' : isDone ? 'text-emerald-300/80' : 'text-fg-faint')
               }
             >
               {s}
@@ -689,79 +928,68 @@ function ProgressPanel({ progress, message, status, startTime }) {
         })}
       </div>
 
-      <div className="h-2 bg-[#181818] rounded-full overflow-hidden mb-2">
-        {status === 'error' ? (
-          <div className="h-full bg-[#e63939] rounded-full w-full opacity-40" />
-        ) : (
-          <div
-            className={`h-full rounded-full transition-all duration-700 ${
-              progress < 100 ? 'progress-shimmer' : 'bg-[#1a8c1a]'
-            }`}
-            style={{ width: `${progress}%` }}
-          />
-        )}
-      </div>
-
-      <p className="text-[0.8rem] text-[#888] mt-2">
-        {status === 'error' ? (
-          <span className="text-[#e63939]">✗ {message}</span>
-        ) : (
-          <>
-            <span className="text-[#e63939] font-bold">{progress}%</span>
-            <span className="mx-2 text-[#333]">·</span>
-            {message}
-            {status === 'running' && startTime && (
-              <span className="ml-2 text-[#555]">· {fmtTime(elapsed)}</span>
-            )}
-          </>
-        )}
-      </p>
+      {message && <p className="text-[0.85rem] text-fg-muted mt-4 leading-snug">{message}</p>}
     </Panel>
   )
 }
 
 // ─── Clip analysis ────────────────────────────────────────────────────────────
 
-const BADGE_STYLE = {
-  hook:        'bg-[#2a0e00] text-[#ff8c2a] border-[#6b3000]',
-  payoff:      'bg-[#18002e] text-[#c987ff] border-[#56228a]',
-  turn:        'bg-[#00102e] text-[#54b4ff] border-[#1a446e]',
-  development: 'bg-[#0a160a] text-[#68c868] border-[#26502a]',
-  broll:       'bg-[#161616] text-[#888]    border-[#2e2e2e]',
+// One color per story role, used for the tag and the edge of each card.
+const ROLE_STYLE = {
+  hook:        { tag: 'bg-orange-400/10 text-orange-300', bar: 'bg-orange-400' },
+  payoff:      { tag: 'bg-violet-400/10 text-violet-300', bar: 'bg-violet-400' },
+  turn:        { tag: 'bg-sky-400/10 text-sky-300',       bar: 'bg-sky-400' },
+  development: { tag: 'bg-emerald-400/10 text-emerald-300', bar: 'bg-emerald-400' },
+  broll:       { tag: 'bg-white/[0.06] text-fg-muted',     bar: 'bg-zinc-500' },
+}
+const roleStyle = (role) => ROLE_STYLE[role] || ROLE_STYLE.broll
+const roleLabel = (role) => (role === 'broll' ? 'B-roll' : role.charAt(0).toUpperCase() + role.slice(1))
+
+function RoleTag({ role }) {
+  return (
+    <span className={`text-[0.68rem] font-semibold px-2 py-[3px] rounded-md ${roleStyle(role).tag}`}>
+      {roleLabel(role)}
+    </span>
+  )
 }
 
 function ClipAnalysis({ clips }) {
   const [open, setOpen] = useState(false)
   if (!clips || !clips.length) return null
   return (
-    <Panel>
+    <Panel className="!p-0 overflow-hidden">
       <button
         onClick={() => setOpen(!open)}
-        className="flex items-center justify-between w-full text-left"
+        className="flex items-center gap-3 w-full text-left px-4 sm:px-5 min-h-[60px]"
       >
-        <p className="text-[0.85rem] font-semibold text-white">
-          🔍 Visual Analysis ({clips.length} clips)
-        </p>
-        <span className="text-[#555] text-sm">{open ? '▲' : '▼'}</span>
+        <div className="w-9 h-9 rounded-xl bg-white/[0.05] text-fg-muted flex items-center justify-center flex-shrink-0">
+          <Icon name="search" className="w-[18px] h-[18px]" />
+        </div>
+        <div className="flex-1">
+          <p className="text-[0.92rem] font-medium text-fg">Visual analysis</p>
+          <p className="num text-[0.75rem] text-fg-subtle">{clips.length} clips scored</p>
+        </div>
+        <Icon name={open ? 'up' : 'down'} className="w-5 h-5 text-fg-subtle" />
       </button>
       {open && (
-        <div className="mt-3 space-y-1.5">
+        <div className="border-t border-white/[0.05] divide-y divide-white/[0.05]">
           {clips.map((c, i) => {
             const role = c.narrative_role || 'development'
-            const badge = BADGE_STYLE[role] || BADGE_STYLE.broll
+            const { title, tag } = prettyName(c.name)
             return (
-              <div
-                key={i}
-                className="flex items-center gap-2 bg-[#0d0d0d] border border-[#1c1c1c] rounded-xl px-3 py-2.5"
-              >
-                <span className={`text-[0.6rem] font-bold px-2 py-0.5 rounded border uppercase tracking-wide flex-shrink-0 ${badge}`}>
-                  {role}
-                </span>
-                <span className="text-[0.62rem] font-semibold px-1.5 py-0.5 rounded border bg-[#141414] text-[#999] border-[#222] flex-shrink-0">
-                  {c.emotion || 'neutral'}
-                </span>
-                <span className="text-[0.8rem] text-[#ddd] flex-1 truncate font-medium">{c.name}</span>
-                <span className="text-[0.75rem] text-[#e63939] font-bold flex-shrink-0">
+              <div key={i} className="flex items-center gap-3 px-4 sm:px-5 py-3">
+                <div className="flex-1 min-w-0">
+                  <p className="text-[0.85rem] text-fg truncate">
+                    {title}
+                    {tag && <span className="ml-1.5 font-mono text-[0.72rem] text-fg-faint">{tag}</span>}
+                  </p>
+                  <div className="flex items-center gap-2 mt-1">
+                    <RoleTag role={role} />
+                    <span className="text-[0.72rem] text-fg-subtle">{c.emotion || 'neutral'}</span>
+                  </div>
+                </div>
+                <span className="num text-[0.9rem] text-fg font-semibold flex-shrink-0">
                   {(c.visual_score || 0).toFixed(2)}
                 </span>
               </div>
@@ -799,34 +1027,25 @@ function ResultPanel({ jobId }) {
   }
 
   return (
-    <div
-      className="bg-gradient-to-br from-[#0b1508] to-[#080d08] border border-[#1a3a1a] rounded-2xl p-6 mt-4
-                 shadow-[0_8px_40px_rgba(0,0,0,0.5)]"
-    >
-      <p className="text-[#6de06d] font-extrabold tracking-wide text-[1.05rem] mb-4">
-        ✅ Video Ready
-      </p>
+    <Panel>
+      <div className="flex items-center gap-2 mb-3">
+        <span className="w-6 h-6 rounded-full bg-emerald-400/15 text-emerald-300 flex items-center justify-center">
+          <Icon name="check" className="w-4 h-4" strokeWidth={2.5} />
+        </span>
+        <p className="text-[1.05rem] font-semibold text-fg">Your video is ready</p>
+      </div>
       <video
         src={downloadUrl(jobId)}
         controls
-        className="w-full rounded-xl bg-black mb-4"
-        style={{ maxHeight: '340px' }}
+        playsInline
+        className="w-full rounded-2xl bg-black mb-3"
+        style={{ maxHeight: '60vh' }}
       />
-      <button
-        onClick={handleDownload}
-        className={
-          'block text-center w-full py-2.5 rounded-xl font-bold text-[#6de06d] ' +
-          'bg-gradient-to-br from-[#0a1f0a] to-[#0e2e0e] border border-[#1a5c1a] ' +
-          'shadow-[0_4px_16px_rgba(20,100,20,0.25)] hover:shadow-[0_6px_24px_rgba(20,100,20,0.4)] ' +
-          'transition-all cursor-pointer w-full'
-        }
-      >
-        📥 Download MP4
-      </button>
-      {dlError && (
-        <p className="text-red-400 text-xs mt-2 text-center">{dlError}</p>
-      )}
-    </div>
+      <Btn primary size="lg" icon="download" onClick={handleDownload} className="w-full">
+        Download MP4
+      </Btn>
+      {dlError && <ErrorBox message={dlError} className="mt-3" />}
+    </Panel>
   )
 }
 
@@ -838,56 +1057,90 @@ function clipOf(ref) {
 
 function StoryCard({ jobId, item, index, count, onMove, onRemove, onLock }) {
   const role = item.role || 'development'
-  const badge = BADGE_STYLE[role] || BADGE_STYLE.broll
+  const shot = String(item.shot || '').replace('_', ' ')
+  const meta = [item.emotion, shot && shot !== 'unknown' ? shot : null].filter(Boolean).join(' · ')
+  const named = item.description ? { title: item.description, tag: '' } : prettyName(item.name)
   return (
     <div
+      id={`story-${index}`}
       className={
-        'flex gap-3 bg-[#0d0d0d] border rounded-xl p-2.5 ' +
-        (item.locked ? 'border-[#5a4a10]' : 'border-[#1c1c1c]')
+        'relative rounded-[18px] border overflow-hidden scroll-mt-28 ' +
+        (item.locked ? 'bg-amber-400/[0.04] border-amber-400/30' : 'bg-ink-900 border-white/[0.06]')
       }
     >
-      <div className="flex flex-col items-center justify-center w-5 text-[0.7rem] text-[#555] font-bold">
-        {index + 1}
-      </div>
-      <img
-        src={thumbUrl(jobId, item.id)}
-        alt=""
-        loading="lazy"
-        className="w-[104px] h-[58px] object-cover rounded-lg bg-black flex-shrink-0"
-      />
-      <div className="flex-1 min-w-0">
-        <div className="flex flex-wrap items-center gap-1 mb-1">
-          <span className={`text-[0.58rem] font-bold px-1.5 py-0.5 rounded border uppercase ${badge}`}>{role}</span>
-          {item.slot && (
-            <span className="text-[0.58rem] font-bold px-1.5 py-0.5 rounded border uppercase bg-[#141414] text-[#e6b339] border-[#3a3010]">
-              {item.slot}
-            </span>
-          )}
-          <span className="text-[0.6rem] text-[#888]">{item.emotion} · {item.shot.replace('_', ' ')}</span>
-          <span className="text-[0.6rem] text-[#e63939] font-bold ml-auto">{(item.seconds || 0).toFixed(1)}s</span>
+      <span className={`absolute left-0 top-0 bottom-0 w-[3px] ${roleStyle(role).bar}`} />
+      <div className="flex gap-3 p-3 pl-4">
+        <div className="relative flex-shrink-0">
+          <img
+            src={thumbUrl(jobId, item.id)}
+            alt=""
+            loading="lazy"
+            className="w-[112px] h-[63px] object-cover rounded-xl bg-black"
+          />
+          <span className="num absolute top-1 left-1 min-w-[22px] h-[22px] px-1 rounded-md bg-black/70 backdrop-blur text-[0.7rem] font-semibold text-white flex items-center justify-center">
+            {index + 1}
+          </span>
+          <span className="num absolute bottom-1 right-1 px-1.5 h-[20px] rounded-md bg-black/70 backdrop-blur text-[0.68rem] font-medium text-white flex items-center">
+            {(item.seconds || 0).toFixed(1)}s
+          </span>
         </div>
-        <p className="text-[0.74rem] text-[#ccc] leading-snug line-clamp-2">
-          {item.description || item.name}
-        </p>
-        {item.transcript && (
-          <p className="text-[0.66rem] text-[#666] italic truncate mt-0.5">“{item.transcript}”</p>
-        )}
-        {index > 0 && item.transition_in && item.transition_in !== 'cut' && (
-          <p className="text-[0.6rem] text-[#557] mt-0.5">↳ {item.transition_in} in</p>
-        )}
+        <div className="flex-1 min-w-0">
+          <div className="flex flex-wrap items-center gap-1.5 mb-1">
+            <RoleTag role={role} />
+            {item.slot && (
+              <span className="text-[0.68rem] font-semibold px-2 py-[3px] rounded-md bg-amber-400/10 text-amber-300">
+                {item.slot}
+              </span>
+            )}
+            {meta && <span className="text-[0.72rem] text-fg-subtle truncate">{meta}</span>}
+          </div>
+          <p className="text-[0.86rem] text-fg leading-snug line-clamp-2">
+            {named.title}
+            {named.tag && <span className="ml-1.5 font-mono text-[0.72rem] text-fg-faint">{named.tag}</span>}
+          </p>
+          {item.transcript && (
+            <p className="text-[0.75rem] text-fg-subtle italic truncate mt-0.5">“{item.transcript}”</p>
+          )}
+        </div>
       </div>
-      <div className="flex flex-col gap-1 flex-shrink-0">
-        <button disabled={index === 0 || item.locked} onClick={() => onMove(index, -1)}
-          className="text-[#666] hover:text-white disabled:opacity-20 text-xs">▲</button>
-        <button disabled={index === count - 1 || item.locked} onClick={() => onMove(index, 1)}
-          className="text-[#666] hover:text-white disabled:opacity-20 text-xs">▼</button>
-        <button onClick={() => onLock(index)} title={item.locked ? 'Unlock' : 'Lock in place'}
-          className={'text-xs ' + (item.locked ? 'text-[#e6b339]' : 'text-[#444] hover:text-[#e6b339]')}>
-          {item.locked ? '🔒' : '🔓'}
+      <div className="flex items-center gap-0.5 px-2 pb-1.5 -mt-1">
+        {index > 0 && item.transition_in && item.transition_in !== 'cut' ? (
+          <span className="text-[0.7rem] text-sky-300/80 pl-2 flex-1 truncate">{item.transition_in} in</span>
+        ) : (
+          <span className="flex-1" />
+        )}
+        <IconBtn name="up" title="Move up" disabled={index === 0 || item.locked} onClick={() => onMove(index, -1)} />
+        <IconBtn name="down" title="Move down" disabled={index === count - 1 || item.locked} onClick={() => onMove(index, 1)} />
+        <IconBtn
+          name={item.locked ? 'lock' : 'unlock'}
+          tone="gold"
+          active={item.locked}
+          title={item.locked ? 'Unlock' : 'Lock in place'}
+          onClick={() => onLock(index)}
+        />
+        <IconBtn name="trash" tone="red" title="Remove" disabled={item.locked} onClick={() => onRemove(index)} />
+      </div>
+    </div>
+  )
+}
+
+// A strip that shows the whole cut at a glance, each clip as wide as it is long.
+function Filmstrip({ jobId, items }) {
+  const total = items.reduce((s, it) => s + (it.seconds || 0), 0) || 1
+  return (
+    <div className="flex h-12 gap-[2px] rounded-xl overflow-hidden bg-ink-950">
+      {items.map((it, i) => (
+        <button
+          key={it.id + ':' + i}
+          onClick={() => document.getElementById(`story-${i}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+          className="relative h-full min-w-[10px] bg-ink-700"
+          style={{ flexGrow: Math.max(0.3, it.seconds || 0), flexBasis: 0 }}
+          title={`${i + 1} · ${(it.seconds || 0).toFixed(1)}s`}
+        >
+          <img src={thumbUrl(jobId, it.id)} alt="" loading="lazy" className="absolute inset-0 w-full h-full object-cover opacity-80" />
+          <span className={`absolute left-0 right-0 bottom-0 h-[3px] ${roleStyle(it.role || 'development').bar}`} />
         </button>
-        <button disabled={item.locked} onClick={() => onRemove(index)} title="Remove"
-          className="text-[#444] hover:text-[#e63939] disabled:opacity-20 text-xs">✕</button>
-      </div>
+      ))}
     </div>
   )
 }
@@ -911,6 +1164,7 @@ function Storyboard({ jobId, data, busy, onRender, reviewPass, setReviewPass }) 
 
   const total = items.reduce((s, it) => s + (it.seconds || 0), 0)
   const target = data.target_duration_sec || 0
+  const offTarget = target && Math.abs(total - target * 1.15) > target * 0.35
 
   const move = (i, d) => {
     const j = i + d
@@ -951,80 +1205,106 @@ function Storyboard({ jobId, data, busy, onRender, reviewPass, setReviewPass }) 
   }
 
   return (
-    <Panel>
-      <div className="flex items-center justify-between mb-3">
-        <Label>Storyboard</Label>
-        <p className={'text-[0.72rem] font-semibold ' + (target && Math.abs(total - target * 1.15) > target * 0.35 ? 'text-[#e6b339]' : 'text-[#777]')}>
-          ~{total.toFixed(0)}s planned · {target}s target
-        </p>
-      </div>
+    <>
+      <Panel>
+        <SectionHead
+          title="Storyboard"
+          hint="Reorder, lock or remove clips, then render."
+          right={
+            <div className="text-right flex-shrink-0">
+              <p className={'num text-[1.05rem] font-semibold leading-tight ' + (offTarget ? 'text-amber-300' : 'text-fg')}>
+                {total.toFixed(0)}s
+              </p>
+              <p className="num text-[0.72rem] text-fg-subtle">of {target}s target</p>
+            </div>
+          }
+        />
 
-      <div className="mb-3">
-        <p className="text-[0.7rem] text-[#666] mb-1">Title card</p>
-        <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Opening title" />
-      </div>
+        {items.length > 0 && <Filmstrip jobId={jobId} items={items} />}
 
-      <div className="space-y-1.5">
+        <div className="mt-4">
+          <p className="text-[0.85rem] text-fg-muted mb-2">Title card</p>
+          <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Opening title" />
+        </div>
+      </Panel>
+
+      <div className="space-y-2 mb-3">
         {items.map((it, i) => (
           <StoryCard key={it.id + ':' + i} jobId={jobId} item={it} index={i} count={items.length}
             onMove={move} onRemove={remove} onLock={lock} />
         ))}
       </div>
 
-      <button onClick={() => setShowPool(!showPool)}
-        className="text-[0.75rem] text-[#777] hover:text-[#e63939] mt-3">
-        {showPool ? '▲' : '▼'} Unused clips ({pool.length})
-      </button>
-      {showPool && (
-        <div className="mt-2 space-y-1.5 max-h-[320px] overflow-y-auto pr-1">
-          {pool.map((p) => (
-            <div key={p.ref} className="flex gap-2 items-start bg-[#0a0a0a] border border-[#181818] rounded-xl p-2">
-              <img src={thumbUrl(jobId, p.ref)} alt="" loading="lazy"
-                className="w-[80px] h-[45px] object-cover rounded bg-black flex-shrink-0" />
-              <div className="flex-1 min-w-0">
-                <p className="text-[0.7rem] text-[#aaa] line-clamp-2">{p.description || p.name}</p>
-                <div className="flex flex-wrap gap-1 mt-1">
-                  <button onClick={() => add(p, p.ref)}
-                    className="text-[0.62rem] px-2 py-0.5 rounded border border-[#2a2a2a] text-[#ccc] hover:border-[#e63939]">
-                    + Add ({(p.seconds || 0).toFixed(1)}s)
-                  </button>
-                  {(p.moments || []).map((m) => (
-                    <button key={m.ref} onClick={() => add({ ...p, description: m.description || p.description,
-                      seconds: Math.max(1.5, (m.end || 0) - (m.start || 0)) }, m.ref)}
-                      title={m.description}
-                      className="text-[0.62rem] px-2 py-0.5 rounded border border-[#222] text-[#888] hover:border-[#e63939]">
-                      + {Number(m.start).toFixed(0)}–{Number(m.end).toFixed(0)}s
-                    </button>
-                  ))}
+      <Panel className="!p-0 overflow-hidden">
+        <button onClick={() => setShowPool(!showPool)}
+          className="flex items-center gap-3 w-full text-left px-4 sm:px-5 min-h-[56px]">
+          <div className="flex-1">
+            <p className="text-[0.92rem] font-medium text-fg">Unused clips</p>
+            <p className="num text-[0.75rem] text-fg-subtle">{pool.length} available to add</p>
+          </div>
+          <Icon name={showPool ? 'up' : 'down'} className="w-5 h-5 text-fg-subtle" />
+        </button>
+        {showPool && (
+          <div className="border-t border-white/[0.05] max-h-[420px] overflow-y-auto divide-y divide-white/[0.05]">
+            {pool.map((p) => {
+              const named = p.description ? { title: p.description, tag: '' } : prettyName(p.name)
+              return (
+                <div key={p.ref} className="flex gap-3 items-start px-4 sm:px-5 py-3">
+                  <img src={thumbUrl(jobId, p.ref)} alt="" loading="lazy"
+                    className="w-[88px] h-[50px] object-cover rounded-lg bg-black flex-shrink-0" />
+                  <div className="flex-1 min-w-0">
+                    <p className="text-[0.82rem] text-fg-muted line-clamp-2 leading-snug">
+                      {named.title}
+                      {named.tag && <span className="ml-1.5 font-mono text-[0.7rem] text-fg-faint">{named.tag}</span>}
+                    </p>
+                    <div className="flex flex-wrap gap-1.5 mt-2">
+                      <button onClick={() => add(p, p.ref)}
+                        className="num inline-flex items-center gap-1 min-h-[32px] text-[0.75rem] px-2.5 rounded-lg bg-ink-700 text-fg hover:bg-ink-600">
+                        <Icon name="plus" className="w-3.5 h-3.5" /> Add {(p.seconds || 0).toFixed(1)}s
+                      </button>
+                      {(p.moments || []).map((m) => (
+                        <button key={m.ref} onClick={() => add({ ...p, description: m.description || p.description,
+                          seconds: Math.max(1.5, (m.end || 0) - (m.start || 0)) }, m.ref)}
+                          title={m.description}
+                          className="num inline-flex items-center gap-1 min-h-[32px] text-[0.75rem] px-2.5 rounded-lg border border-white/[0.08] text-fg-muted hover:text-fg hover:border-white/20">
+                          <Icon name="plus" className="w-3.5 h-3.5" /> {Number(m.start).toFixed(0)}–{Number(m.end).toFixed(0)}s
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                 </div>
-              </div>
-            </div>
-          ))}
-          {!pool.length && <p className="text-[0.7rem] text-[#444]">Every clip is already in the edit.</p>}
-        </div>
-      )}
+              )
+            })}
+            {!pool.length && <p className="text-[0.8rem] text-fg-subtle px-5 py-4">Every clip is already in the edit.</p>}
+          </div>
+        )}
+      </Panel>
 
-      <Divider />
-      <p className="text-[0.75rem] text-[#888] mb-1.5">Tell the editor what to change</p>
-      <Textarea rows={2} value={instruction} onChange={(e) => setInstruction(e.target.value)}
-        placeholder="e.g. shorter intro, more of the dog, end on the sunset shot" />
-      <div className="flex gap-2 mt-2">
-        <Btn onClick={handleRevise} disabled={revising || busy} className="flex-1">
-          {revising ? 'Revising…' : instruction.trim() ? '✨ Apply change' : 'Save edits'}
+      <Panel>
+        <SectionHead title="Ask for changes" hint="Describe it in plain words and the editor reworks the order." />
+        <Textarea rows={2} value={instruction} onChange={(e) => setInstruction(e.target.value)}
+          placeholder="e.g. shorter intro, more of the dog, end on the sunset shot" />
+        <Btn icon={instruction.trim() ? 'sparkle' : 'check'} onClick={handleRevise} disabled={revising || busy}
+          className="w-full mt-2.5">
+          {revising ? 'Revising…' : instruction.trim() ? 'Apply change' : 'Save edits'}
         </Btn>
-      </div>
-      {notes && <p className="text-[0.72rem] text-[#6de06d] mt-2">{notes}</p>}
-      {err && <p className="text-[0.72rem] text-[#e63939] mt-2">{err}</p>}
+        {notes && (looksLikeError(notes)
+          ? <ErrorBox message={notes} className="mt-3" />
+          : <SuccessNote className="mt-3">{notes}</SuccessNote>)}
+        {err && <ErrorBox message={err} className="mt-3" />}
 
-      <Divider />
-      <div className="flex items-center justify-between mb-3">
-        <Toggle label="AI review pass (draft → critique → fix)" value={reviewPass} onChange={setReviewPass} />
-      </div>
-      <Btn primary onClick={() => onRender(items, title)} disabled={busy || revising || !items.length}
-        className="w-full py-3.5">
-        🎬  Render this cut
-      </Btn>
-    </Panel>
+        <Divider />
+        <Toggle label="AI review pass" hint="Drafts, critiques, then fixes weak cuts. Slower."
+          value={reviewPass} onChange={setReviewPass} />
+      </Panel>
+
+      <ActionBar>
+        <Btn primary size="lg" icon="film" onClick={() => onRender(items, title)} disabled={busy || revising || !items.length}
+          className="w-full">
+          Render this cut
+        </Btn>
+      </ActionBar>
+    </>
   )
 }
 
@@ -1033,20 +1313,30 @@ function ReviewSummary({ review }) {
   const c = review.critique
   return (
     <Panel>
-      <p className="text-[0.85rem] font-semibold text-white mb-1">
-        🧐 AI review {c.score != null && <span className="text-[#e63939]">· draft scored {c.score}/10</span>}
-      </p>
-      {c.summary && <p className="text-[0.75rem] text-[#999] mb-2">{c.summary}</p>}
+      <SectionHead
+        title="AI review"
+        right={c.score != null && (
+          <span className="num text-[0.8rem] font-semibold px-2.5 py-1 rounded-full bg-white/[0.06] text-fg flex-shrink-0">
+            Draft {c.score}/10
+          </span>
+        )}
+      />
+      {c.summary && <p className="text-[0.85rem] text-fg-muted mb-3 leading-relaxed">{c.summary}</p>}
       {(c.issues || []).length > 0 && (
-        <ul className="text-[0.72rem] text-[#888] list-disc pl-4 space-y-0.5">
+        <ul className="space-y-2 mb-3">
           {c.issues.map((it, i) => (
-            <li key={i}>#{it.position} @ {it.time_sec}s — {it.problem}</li>
+            <li key={i} className="flex gap-2.5 text-[0.8rem] text-fg-muted leading-snug">
+              <span className="num flex-shrink-0 text-[0.72rem] font-semibold text-fg bg-ink-700 rounded-md px-1.5 h-[20px] flex items-center">
+                #{it.position} · {it.time_sec}s
+              </span>
+              <span>{it.problem}</span>
+            </li>
           ))}
         </ul>
       )}
-      <p className="text-[0.72rem] mt-2 text-[#6de06d]">
+      <SuccessNote>
         {review.revised ? `Fixed before the final render: ${review.notes || ''}` : 'No changes were needed.'}
-      </p>
+      </SuccessNote>
     </Panel>
   )
 }
@@ -1060,60 +1350,83 @@ function RateResult({ jobId }) {
     } catch {}
   }
   return (
-    <div className="flex items-center justify-center gap-3 mt-3 text-[0.75rem] text-[#666]">
+    <div className="flex items-center justify-center gap-2 my-4 text-[0.85rem] text-fg-subtle">
       {rated ? (
-        <span>Thanks — the editor learns from this.</span>
+        <span>Thanks, the editor learns from this.</span>
       ) : (
         <>
-          <span>How was this cut?</span>
-          <button onClick={() => rate('up')} className="hover:scale-110 transition-transform">👍</button>
-          <button onClick={() => rate('down')} className="hover:scale-110 transition-transform">👎</button>
+          <span className="mr-1">How was this cut?</span>
+          <IconBtn name="thumbUp" title="Good cut" onClick={() => rate('up')} />
+          <IconBtn name="thumbDown" title="Bad cut" onClick={() => rate('down')} />
         </>
       )}
     </div>
   )
 }
 
-// ─── Step indicator ───────────────────────────────────────────────────────────
+// ─── Header + step indicator ─────────────────────────────────────────────────
 
-function StepBar({ step, onBack }) {
-  const steps = ['Clips', 'Settings', 'Generate']
+const STEP_NAMES = ['Clips', 'Settings', 'Generate']
+
+function Header({ step, onBack }) {
   return (
-    <div className="flex items-center justify-center gap-0 mb-8 px-4">
-      {steps.map((label, i) => {
-        const n = i + 1
-        const done = step > n
-        const active = step === n
-        return (
-          <div key={n} className="flex items-center">
-            <button
-              onClick={() => done && onBack(n)}
-              disabled={!done}
-              className={
-                'flex items-center gap-2 px-3 py-2 rounded-xl text-[0.78rem] font-bold transition-all ' +
-                (active
-                  ? 'text-white bg-[#1a0808] border border-[#e63939] shadow-[0_0_14px_rgba(230,57,57,0.22)]'
-                  : done
-                  ? 'text-[#5ed85e] bg-[#0a160a] border border-[#1a5c1a] cursor-pointer hover:border-[#5ed85e]'
-                  : 'text-[#333] bg-[#0d0d0d] border border-[#1c1c1c] cursor-default')
-              }
-            >
-              <span className={
-                'w-5 h-5 rounded-full flex items-center justify-center text-[0.65rem] font-black flex-shrink-0 ' +
-                (active ? 'bg-[#e63939] text-white' : done ? 'bg-[#1a5c1a] text-[#5ed85e]' : 'bg-[#181818] text-[#333]')
-              }>
-                {done ? '✓' : n}
-              </span>
-              {label}
-            </button>
-            {i < steps.length - 1 && (
-              <div className={
-                'w-8 h-px mx-1 ' + (step > n ? 'bg-[#1a5c1a]' : 'bg-[#1c1c1c]')
-              } />
-            )}
+    <header className="sticky top-0 z-20 bg-ink-950/85 backdrop-blur-xl border-b border-white/[0.05] pt-safe">
+      <div className="max-w-[640px] mx-auto px-4 pt-3 pb-3">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-[10px] bg-brand flex items-center justify-center shadow-brand">
+              <Icon name="play" className="w-4 h-4 text-white" strokeWidth={0} />
+            </div>
+            <div className="leading-none">
+              <p className="text-[0.95rem] font-bold tracking-tight text-fg">Keemography</p>
+              <p className="text-[0.68rem] text-fg-subtle mt-0.5">AI video editor</p>
+            </div>
           </div>
-        )
-      })}
+          <p className="num text-[0.78rem] text-fg-subtle">
+            Step {step} of {STEP_NAMES.length}
+          </p>
+        </div>
+
+        <div className="grid grid-cols-3 gap-1.5 mt-3">
+          {STEP_NAMES.map((label, i) => {
+            const n = i + 1
+            const done = step > n
+            const active = step === n
+            return (
+              <button
+                key={n}
+                onClick={() => done && onBack(n)}
+                disabled={!done}
+                className="text-left group"
+              >
+                <span
+                  className={
+                    'block h-1 rounded-full ' +
+                    (active ? 'bg-brand' : done ? 'bg-fg/70 group-hover:bg-fg' : 'bg-ink-600')
+                  }
+                />
+                <span
+                  className={
+                    'block text-[0.72rem] mt-1.5 font-medium ' +
+                    (active ? 'text-fg' : done ? 'text-fg-muted' : 'text-fg-faint')
+                  }
+                >
+                  {label}
+                </span>
+              </button>
+            )
+          })}
+        </div>
+      </div>
+    </header>
+  )
+}
+
+function Stat({ label, value }) {
+  return (
+    <div className="rounded-2xl bg-ink-900 border border-white/[0.06] px-3.5 py-3">
+      <p className="text-[0.72rem] text-fg-subtle">{label}</p>
+      <p className="num text-[0.95rem] text-fg font-semibold mt-0.5 truncate">{value}</p>
     </div>
   )
 }
@@ -1161,6 +1474,9 @@ export default function App() {
 
   // ── Cleanup SSE on unmount ──────────────────────────────────────────────
   useEffect(() => () => cleanupRef.current?.(), [])
+
+  // Start each step at the top of the page.
+  useEffect(() => { window.scrollTo({ top: 0 }) }, [step])
 
   // ── Clip management ─────────────────────────────────────────────────────
   const handleAddClips = (newClips) => setClips((prev) => [...prev, ...newClips])
@@ -1253,6 +1569,7 @@ export default function App() {
     setProgress(67)
     setMessage('Rendering…')
     setStartTime(Date.now())
+    window.scrollTo({ top: 0, behavior: 'smooth' })
     try {
       await renderPlan(jobId, items, { title, reviewPass })
       followJob(jobId)
@@ -1282,53 +1599,46 @@ export default function App() {
   }
 
   const isRunning = jobStatus === 'running'
+  const showGenerate = step === 3 && !isRunning && jobStatus !== 'done' && jobStatus !== 'planned'
+  const aspectLabel = ASPECTS.find((a) => a.value === settings.aspect)?.label || settings.aspect
 
   return (
-    <div className="min-h-screen bg-[#080808]">
-      {/* ── Header ────────────────────────────────────────────────── */}
-      <header className="bg-gradient-to-br from-[#0e0e0e] to-[#150808] border-b border-[#1e1e1e] text-center py-7 mb-8">
-        <h1 className="text-[1.55rem] font-black tracking-[0.14em] uppercase text-white">
-          Keem<span className="text-[#e63939]">ography</span>
-        </h1>
-        <p className="text-[0.7rem] text-[#555] tracking-[0.22em] uppercase mt-1">
-          AI Video Editor
-        </p>
-      </header>
-
-      {/* ── Step indicator ────────────────────────────────────────── */}
-      <StepBar step={step} onBack={(n) => setStep(n)} />
+    <div className="min-h-screen bg-ink-950">
+      <Header step={step} onBack={(n) => setStep(n)} />
 
       {/* ── Step content ──────────────────────────────────────────── */}
-      <main className="max-w-[640px] mx-auto px-4 pb-20">
+      <main className="max-w-[640px] mx-auto px-4 pt-5 pb-36">
 
         {/* ══════════════ STEP 1 — CLIPS ══════════════ */}
         {step === 1 && (
           <div>
             <Panel>
-              <Label>Select Footage</Label>
+              <SectionHead title="Add your footage" hint="Pick clips from your phone, or paste links below." />
               <UploadZone clips={clips} onAdd={handleAddClips} onRemove={handleRemoveClip} />
-              <div className="mt-4">
-                <p className="text-[0.78rem] text-[#555] mb-1.5">Or paste direct video URLs</p>
-                <UrlFetcher onAdd={handleAddClips} />
-              </div>
             </Panel>
 
-            {clips.length > 0 && (
-              <div className="mt-2 mb-4 px-1">
-                <p className="text-[0.72rem] text-[#555]">
-                  {clips.length} clip{clips.length > 1 ? 's' : ''} ready
-                </p>
+            <Panel>
+              <div className="flex items-center gap-2 mb-3">
+                <Icon name="link" className="w-4 h-4 text-fg-subtle" />
+                <p className="text-[0.9rem] text-fg font-medium">From a link</p>
               </div>
-            )}
+              <UrlFetcher onAdd={handleAddClips} />
+            </Panel>
 
-            <Btn
-              primary
-              onClick={() => setStep(2)}
-              disabled={clips.length === 0}
-              className="w-full py-3.5 mt-2"
-            >
-              Next: Configure →
-            </Btn>
+            <ActionBar>
+              <Btn
+                primary
+                size="lg"
+                onClick={() => setStep(2)}
+                disabled={clips.length === 0}
+                className="w-full"
+              >
+                {clips.length > 0
+                  ? `Continue with ${clips.length} clip${clips.length > 1 ? 's' : ''}`
+                  : 'Add clips to continue'}
+                {clips.length > 0 && <Icon name="right" className="w-[18px] h-[18px]" />}
+              </Btn>
+            </ActionBar>
           </div>
         )}
 
@@ -1337,36 +1647,24 @@ export default function App() {
           <div>
             {/* Story */}
             <Panel>
-              <Label>Story</Label>
+              <SectionHead title="What's the story?" hint="The AI uses this to rank and arrange your clips." />
               <Textarea
                 value={storyline}
                 onChange={(e) => setStoryline(e.target.value)}
-                placeholder="e.g. A behind-the-scenes look at a golden-hour photoshoot — raw, emotional, cinematic."
+                placeholder="e.g. A behind-the-scenes look at a golden-hour photoshoot. Raw, emotional, cinematic."
                 rows={4}
               />
-              <p className="text-[0.72rem] text-[#444] mt-1.5">
-                The AI uses this to rank and arrange your clips.
-              </p>
             </Panel>
-
-            <Divider />
 
             {/* Settings */}
             <Panel>
-              <Label>Settings</Label>
+              <SectionHead title="Style" />
               <SettingsPanel settings={settings} onChange={setSettings} />
             </Panel>
 
-            <Divider />
-
             {/* Music */}
             <Panel>
-              <Label>
-                Music{' '}
-                <span className="text-[#555] font-normal text-[0.72rem] normal-case tracking-normal">
-                  (optional)
-                </span>
-              </Label>
+              <SectionHead title="Music" hint="Optional. The AI picks the best section to use." />
               <MusicUpload
                 musicInfo={musicInfo}
                 musicTrim={musicTrim}
@@ -1386,77 +1684,80 @@ export default function App() {
               />
             </Panel>
 
-            <Divider />
-
-            {/* Keyword filters */}
-            <div className="mb-4">
+            {/* Advanced: keyword filters + API key */}
+            <Panel className="!p-0 overflow-hidden">
               <button
                 onClick={() => setShowKeywords(!showKeywords)}
-                className="text-[0.78rem] text-[#666] hover:text-[#e63939] transition-colors"
+                className="flex items-center gap-3 w-full text-left px-4 sm:px-5 min-h-[56px]"
               >
-                🔍 Keyword filters {showKeywords ? '▲' : '▼'} (optional)
+                <Icon name="search" className="w-[18px] h-[18px] text-fg-subtle" />
+                <span className="flex-1 text-[0.92rem] text-fg">Keyword filters</span>
+                <span className="text-[0.75rem] text-fg-subtle">Optional</span>
+                <Icon name={showKeywords ? 'up' : 'down'} className="w-5 h-5 text-fg-subtle" />
               </button>
               {showKeywords && (
-                <Panel className="mt-2">
-                  <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <p className="text-[0.72rem] text-[#666] mb-1">Prioritize</p>
-                      <Input
-                        value={priorityKw}
-                        onChange={(e) => setPriorityKw(e.target.value)}
-                        placeholder="dance, culture, joy"
-                      />
-                    </div>
-                    <div>
-                      <p className="text-[0.72rem] text-[#666] mb-1">Exclude</p>
-                      <Input
-                        value={excludeKw}
-                        onChange={(e) => setExcludeKw(e.target.value)}
-                        placeholder="blurry, quiet"
-                      />
-                    </div>
+                <div className="px-4 sm:px-5 pb-4 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <p className="text-[0.8rem] text-fg-muted mb-1.5">Prioritize</p>
+                    <Input
+                      value={priorityKw}
+                      onChange={(e) => setPriorityKw(e.target.value)}
+                      placeholder="dance, culture, joy"
+                    />
                   </div>
-                </Panel>
+                  <div>
+                    <p className="text-[0.8rem] text-fg-muted mb-1.5">Exclude</p>
+                    <Input
+                      value={excludeKw}
+                      onChange={(e) => setExcludeKw(e.target.value)}
+                      placeholder="blurry, quiet"
+                    />
+                  </div>
+                </div>
               )}
-            </div>
-
-            {/* API key override */}
-            <div className="mb-6">
+              <div className="h-px bg-white/[0.05]" />
               <button
                 onClick={() => setShowApiKey(!showApiKey)}
-                className="text-[0.72rem] text-[#444] hover:text-[#e63939] transition-colors"
+                className="flex items-center gap-3 w-full text-left px-4 sm:px-5 min-h-[56px]"
               >
-                🔑 Override API key {showApiKey ? '▲' : '▼'}
+                <Icon name="key" className="w-[18px] h-[18px] text-fg-subtle" />
+                <span className="flex-1 text-[0.92rem] text-fg">Use a different API key</span>
+                <Icon name={showApiKey ? 'up' : 'down'} className="w-5 h-5 text-fg-subtle" />
               </button>
               {showApiKey && (
-                <div className="mt-2">
+                <div className="px-4 sm:px-5 pb-4">
                   <Input
                     value={apiKeyInput}
                     onChange={(e) => setApiKeyInput(e.target.value)}
-                    placeholder="sk-… (uses server default)"
+                    placeholder="sk-… (leave empty to use the server's key)"
                     type="password"
                   />
                 </div>
               )}
-            </div>
+            </Panel>
 
-            {/* Nav */}
-            <div className="flex gap-3">
-              <Btn onClick={() => setStep(1)} className="flex-1">← Back</Btn>
-              <Btn
-                primary
-                onClick={() => setStep(3)}
-                disabled={storyline.trim().length === 0}
-                className="flex-[2] py-3.5"
-              >
-                Next: Generate →
-              </Btn>
-            </div>
-            {storyline.trim().length === 0 && (
-              <p className="text-[0.72rem] text-[#555] mt-2 text-center">
-                Add a story description to continue
-              </p>
-            )}
+            <ActionBar>
+              {storyline.trim().length === 0 && (
+                <p className="text-[0.75rem] text-fg-subtle text-center mb-2">
+                  Add a story description to continue
+                </p>
+              )}
+              <div className="flex gap-2">
+                <Btn size="lg" icon="left" onClick={() => setStep(1)} className="px-4" title="Back">
+                  <span className="sr-only">Back</span>
+                </Btn>
+                <Btn
+                  primary
+                  size="lg"
+                  onClick={() => setStep(3)}
+                  disabled={storyline.trim().length === 0}
+                  className="flex-1"
+                >
+                  Review and generate
+                  <Icon name="right" className="w-[18px] h-[18px]" />
+                </Btn>
+              </div>
+            </ActionBar>
           </div>
         )}
 
@@ -1464,66 +1765,28 @@ export default function App() {
         {step === 3 && (
           <div>
             {/* Summary */}
-            {!isRunning && jobStatus !== 'done' && jobStatus !== 'planned' && (
+            {showGenerate && (
               <Panel>
-                <Label>Ready to generate</Label>
-                <div className="space-y-1.5 text-[0.82rem] text-[#999]">
-                  <p>
-                    <span className="text-[#555] mr-2">Clips</span>
-                    <span className="text-white font-semibold">{clips.length}</span>
-                  </p>
-                  <p>
-                    <span className="text-[#555] mr-2">Tone</span>
-                    <span className="text-white font-semibold">{settings.tone}</span>
-                  </p>
-                  <p>
-                    <span className="text-[#555] mr-2">Duration</span>
-                    <span className="text-white font-semibold">{settings.targetDuration}s</span>
-                  </p>
-                  <p>
-                    <span className="text-[#555] mr-2">Shape</span>
-                    <span className="text-white font-semibold">{settings.aspect}</span>
-                  </p>
-                  <p className="text-[#555] mt-2 italic leading-snug line-clamp-2">
-                    "{storyline.slice(0, 120)}{storyline.length > 120 ? '…' : ''}"
-                  </p>
+                <SectionHead title="Ready to generate" />
+                <div className="grid grid-cols-2 gap-2">
+                  <Stat label="Clips" value={clips.length} />
+                  <Stat label="Tone" value={settings.tone} />
+                  <Stat label="Length" value={`${settings.targetDuration}s`} />
+                  <Stat label="Shape" value={aspectLabel} />
                 </div>
-                <div className="flex flex-col gap-2 mt-4">
-                  <Toggle label="Review storyboard before rendering" value={useStoryboard} onChange={setUseStoryboard} />
-                  <Toggle label="AI review pass (slower, catches weak cuts)" value={reviewPass} onChange={setReviewPass} />
+                <p className="text-[0.85rem] text-fg-muted mt-3 italic leading-snug line-clamp-3">
+                  “{storyline.slice(0, 160)}{storyline.length > 160 ? '…' : ''}”
+                </p>
+                <div className="rounded-2xl bg-ink-900 border border-white/[0.06] px-4 mt-4 divide-y divide-white/[0.05]">
+                  <Toggle label="Review storyboard first" hint="See and edit the plan before it renders"
+                    value={useStoryboard} onChange={setUseStoryboard} />
+                  <Toggle label="AI review pass" hint="Slower, catches weak cuts"
+                    value={reviewPass} onChange={setReviewPass} />
                 </div>
-              </Panel>
-            )}
-
-            {/* Storyboard */}
-            {jobStatus === 'planned' && planData && jobId && (
-              <Storyboard jobId={jobId} data={planData} busy={isRunning} onRender={handleRender}
-                reviewPass={reviewPass} setReviewPass={setReviewPass} />
-            )}
-
-            {/* Generate button */}
-            {!isRunning && jobStatus !== 'done' && jobStatus !== 'planned' && (
-              <>
-                <Btn
-                  primary
-                  onClick={handleGenerate}
-                  disabled={isRunning}
-                  className="w-full py-4 mt-2 text-[1.1rem]"
-                >
-                  ⬡  Generate Video
+                <Btn ghost size="sm" icon="edit" onClick={() => setStep(2)} className="mt-3 -ml-2">
+                  Edit settings
                 </Btn>
-                <div className="flex justify-center mt-3">
-                  <Btn onClick={() => setStep(2)} className="text-xs px-3 py-1.5">
-                    ← Edit settings
-                  </Btn>
-                </div>
-              </>
-            )}
-
-            {error && !isRunning && (
-              <p className="text-[#e63939] text-sm mt-3 bg-[#1a0808] border border-[#3a1212] rounded-xl px-4 py-3">
-                {error}
-              </p>
+              </Panel>
             )}
 
             {/* Progress */}
@@ -1536,12 +1799,42 @@ export default function App() {
               />
             )}
 
-            {/* Clip analysis */}
-            {clipAnalysis.length > 0 && (
-              <>
-                <Divider />
-                <ClipAnalysis clips={clipAnalysis} />
-              </>
+            {error && !isRunning && jobStatus !== 'error' && <ErrorBox message={error} className="mb-3" />}
+
+            {/* Storyboard */}
+            {jobStatus === 'planned' && planData && jobId && (
+              <Storyboard jobId={jobId} data={planData} busy={isRunning} onRender={handleRender}
+                reviewPass={reviewPass} setReviewPass={setReviewPass} />
+            )}
+
+            {/* Generate button */}
+            {showGenerate && (
+              <ActionBar>
+                <Btn
+                  primary
+                  size="lg"
+                  icon="sparkle"
+                  onClick={handleGenerate}
+                  disabled={isRunning}
+                  className="w-full"
+                >
+                  Generate video
+                </Btn>
+              </ActionBar>
+            )}
+
+            {/* Error recovery buttons */}
+            {jobStatus === 'error' && !isRunning && (
+              <div className="grid grid-cols-2 gap-2 mb-3">
+                {planData && (
+                  <Btn icon="film" onClick={backToStoryboard} className="col-span-2">
+                    Back to storyboard
+                  </Btn>
+                )}
+                <Btn icon="edit" onClick={() => { resetJob(); setStep(2) }} className="col-span-2">
+                  Change settings
+                </Btn>
+              </div>
             )}
 
             {/* Result */}
@@ -1550,56 +1843,27 @@ export default function App() {
                 <ResultPanel jobId={jobId} />
                 <RateResult jobId={jobId} />
                 <ReviewSummary review={review} />
-                <div className="flex justify-center mt-3">
-                  <Btn onClick={backToStoryboard} className="text-xs px-3 py-1.5">
-                    🎞  Edit storyboard & re-render
+                <div className="grid grid-cols-2 gap-2 mb-3">
+                  <Btn icon="film" onClick={backToStoryboard} className="col-span-2">
+                    Edit storyboard and re-render
+                  </Btn>
+                  <Btn icon="refresh" onClick={handleGenerate}>
+                    Regenerate
+                  </Btn>
+                  <Btn icon="edit" onClick={() => { resetJob(); setStep(2) }}>
+                    Edit settings
                   </Btn>
                 </div>
-                <div className="flex gap-3 mt-4">
-                  <Btn
-                    primary
-                    onClick={handleGenerate}
-                    className="flex-1 py-3"
-                  >
-                    🔄  Regenerate
+                <div className="flex justify-center">
+                  <Btn ghost size="sm" icon="plus" onClick={() => { resetJob(); setStep(1); setClips([]) }}>
+                    Start a new video
                   </Btn>
-                  <Btn
-                    onClick={() => { resetJob(); setStep(2) }}
-                    className="flex-1 py-3"
-                  >
-                    ✏️  Edit & Regenerate
-                  </Btn>
-                </div>
-                <div className="flex justify-center mt-3">
-                  <button
-                    onClick={() => { resetJob(); setStep(1); setClips([]) }}
-                    className="text-xs text-[#555] hover:text-[#aaa] transition-colors cursor-pointer"
-                  >
-                    ↩ Start new video
-                  </button>
                 </div>
               </>
             )}
 
-            {/* Error recovery buttons */}
-            {jobStatus === 'error' && !isRunning && (
-              <div className="flex gap-3 mt-3">
-                {planData && (
-                  <Btn onClick={backToStoryboard} className="flex-1 py-3">
-                    🎞  Back to storyboard
-                  </Btn>
-                )}
-                <Btn primary onClick={handleGenerate} className="flex-1 py-3">
-                  🔄  Try Again
-                </Btn>
-                <Btn
-                  onClick={() => { resetJob(); setStep(2) }}
-                  className="flex-1 py-3"
-                >
-                  ✏️  Edit & Retry
-                </Btn>
-              </div>
-            )}
+            {/* Clip analysis */}
+            {clipAnalysis.length > 0 && <ClipAnalysis clips={clipAnalysis} />}
           </div>
         )}
 
