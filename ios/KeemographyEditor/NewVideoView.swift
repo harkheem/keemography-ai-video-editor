@@ -30,39 +30,95 @@ struct NewVideoView: View {
     private var clipCount: Int { picked.count + files.count }
     private var story: String { settings.story.trimmingCharacters(in: .whitespacesAndNewlines) }
 
+    private var canStart: Bool { clipCount > 0 && !story.isEmpty && work == nil && !tooBig }
+
+    private var startTitle: String {
+        switch clipCount {
+        case 0: return "Start editing"
+        case 1: return "Start editing 1 clip"
+        default: return "Start editing \(clipCount) clips"
+        }
+    }
+
+    private var secondsBinding: Binding<Double> {
+        Binding(get: { Double(settings.seconds) }, set: { settings.seconds = Int($0.rounded()) })
+    }
+
     var body: some View {
         NavigationStack {
             Form {
                 Section {
                     PhotosPicker(selection: $picked, maxSelectionCount: 300, matching: .videos,
                                  preferredItemEncoding: .current, photoLibrary: .shared()) {
-                        LabeledContent("From Photos", value: picked.isEmpty ? "Choose" : "\(picked.count)")
+                        LabeledContent {
+                            Text(picked.isEmpty ? "Choose" : "\(picked.count)")
+                        } label: {
+                            Label("From Photos", systemImage: "photo.on.rectangle")
+                        }
                     }
                     Button { choosingFiles = true } label: {
-                        LabeledContent("From Files", value: files.isEmpty ? "Choose" : "\(files.count)")
+                        LabeledContent {
+                            Text(files.isEmpty ? "Choose" : "\(files.count)")
+                        } label: {
+                            Label("From Files", systemImage: "folder")
+                        }
                     }
                     .fileImporter(isPresented: $choosingFiles, allowedContentTypes: [.movie],
                                   allowsMultipleSelection: true) { result in
                         if case .success(let urls) = result { files = urls }
                     }
                 } header: { Text("Clips") } footer: { spaceNote }
+                    .listRowBackground(Theme.card)
+
                 Section {
                     TextField("A golden-hour photoshoot, raw and emotional", text: $settings.story, axis: .vertical)
                         .lineLimit(3...6)
                 } header: { Text("Story") } footer: { Text("The editor uses this to pick and order your clips.") }
+                    .listRowBackground(Theme.card)
+
                 Section("Style") {
-                    Picker("Tone", selection: $settings.tone) {
-                        ForEach(VideoSettings.tones, id: \.self) { Text($0) }
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Tone").font(.subheadline).foregroundStyle(.secondary)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(VideoSettings.tones, id: \.self) { tone in
+                                    ToneChip(title: tone, selected: settings.tone == tone) { settings.tone = tone }
+                                }
+                            }
+                        }
                     }
-                    Stepper("Length: \(settings.seconds) seconds", value: $settings.seconds, in: 15...180, step: 5)
-                    Picker("Shape", selection: $settings.aspect) {
-                        ForEach(VideoSettings.aspects, id: \.self) { Text($0 == "auto" ? "Automatic" : $0).tag($0) }
+                    .padding(.vertical, 4)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Length").font(.subheadline).foregroundStyle(.secondary)
+                            Spacer()
+                            Text("\(settings.seconds) seconds").font(.subheadline.weight(.semibold)).monospacedDigit()
+                        }
+                        Slider(value: secondsBinding, in: 15...180, step: 5)
                     }
+                    .padding(.vertical, 4)
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Shape").font(.subheadline).foregroundStyle(.secondary)
+                        Picker("Shape", selection: $settings.aspect) {
+                            ForEach(VideoSettings.aspects, id: \.self) { Text($0 == "auto" ? "Auto" : $0).tag($0) }
+                        }
+                        .pickerStyle(.segmented)
+                    }
+                    .padding(.vertical, 4)
+
                     Toggle("Opening title", isOn: $settings.openingTitle)
                 }
+                .listRowBackground(Theme.card)
+
                 Section("Sound") {
                     Button { choosingMusic = true } label: {
-                        LabeledContent("Music", value: music?.lastPathComponent ?? "None")
+                        LabeledContent {
+                            Text(music?.lastPathComponent ?? "None").lineLimit(1)
+                        } label: {
+                            Label("Music", systemImage: "music.note")
+                        }
                     }
                     .fileImporter(isPresented: $choosingMusic, allowedContentTypes: [.audio]) { result in
                         if case .success(let url) = result { music = url }
@@ -70,6 +126,8 @@ struct NewVideoView: View {
                     if music != nil { Button("Remove music", role: .destructive) { music = nil } }
                     Toggle("Keep the clips' own sound", isOn: $settings.keepOriginalAudio)
                 }
+                .listRowBackground(Theme.card)
+
                 Section {
                     Toggle("Let me review the storyboard first", isOn: $settings.storyboard)
                     Toggle("Extra AI review", isOn: $settings.aiReview)
@@ -79,29 +137,48 @@ struct NewVideoView: View {
                          ? "Your Mac stops for your OK before it makes the final video."
                          : "Your Mac goes straight to the finished video.")
                 }
-                if let error { Section { Text(error).foregroundStyle(.red) } }
+                .listRowBackground(Theme.card)
+
+                if let error {
+                    Section { ErrorLine(text: error) }
+                        .listRowBackground(Theme.card)
+                }
             }
+            .themedList()
             .disabled(work != nil)
             .navigationTitle("New video")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(Theme.background, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { work?.cancel(); dismiss() }
                 }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Start", action: start).disabled(clipCount == 0 || story.isEmpty || work != nil || tooBig)
+            }
+            .safeAreaInset(edge: .bottom) {
+                BottomBar {
+                    if clipCount == 0 || story.isEmpty {
+                        Text(clipCount == 0 ? "Pick some clips to start" : "Add a story to start")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    Button(action: start) {
+                        Label(startTitle, systemImage: "wand.and.stars")
+                    }
+                    .buttonStyle(PrimaryButtonStyle())
+                    .disabled(!canStart)
                 }
             }
             .overlay {
                 if work != nil {
                     VStack(spacing: 14) {
-                        ProgressView()
+                        ProgressView().controlSize(.large).tint(Theme.brand)
                         Text(step).font(.headline)
                         Text("Keep the app open for this part. After it, you can lock your phone.")
                             .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
                     }
                     .padding(24)
-                    .background(.regularMaterial, in: .rect(cornerRadius: 18))
+                    .frame(maxWidth: .infinity)
+                    .background(Theme.raised, in: .rect(cornerRadius: 20))
+                    .overlay(RoundedRectangle(cornerRadius: 20).stroke(Theme.line))
                     .padding(32)
                 }
             }
@@ -121,7 +198,7 @@ struct NewVideoView: View {
         if let needed {
             if tooBig {
                 Text("These need \(Files.text(needed + Files.spareSpace)) of free space and your phone has \(Files.text(freeSpace)). Free up \(Files.text(missing)) more, or pick fewer clips.")
-                    .foregroundStyle(.red)
+                    .foregroundStyle(Theme.softRed)
             } else {
                 Text("These clips take \(Files.text(needed)) while they upload. Your phone has \(Files.text(freeSpace)) free. The space comes back as they're sent.")
             }
@@ -208,5 +285,24 @@ struct NewVideoView: View {
             return try Files.split(url)
         }
         return try await withTaskCancellationHandler { try await splitting.value } onCancel: { splitting.cancel() }
+    }
+}
+
+/// One tone choice: filled white when picked, like the editor's web page.
+private struct ToneChip: View {
+    let title: String
+    let selected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.subheadline.weight(.medium))
+                .padding(.horizontal, 14)
+                .frame(minHeight: 36)
+                .foregroundStyle(selected ? Color.black : Color.secondary)
+                .background(selected ? Color.white : Theme.raised, in: .capsule)
+        }
+        .buttonStyle(.plain)
     }
 }

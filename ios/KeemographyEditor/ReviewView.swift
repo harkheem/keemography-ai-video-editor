@@ -13,11 +13,16 @@ struct ReviewView: View {
                 if let api = store.api { EditorPage(api: api, job: job) }
             }
             .ignoresSafeArea(edges: .bottom)
+            .background(Theme.background)
             .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(Theme.background, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
                 if store.saving.contains(job) {
-                    ToolbarItem(placement: .primaryAction) { HStack { Text("Saving"); ProgressView() } }
+                    ToolbarItem(placement: .primaryAction) {
+                        HStack(spacing: 8) { ProgressView(); Text("Saving to Photos").font(.subheadline) }
+                    }
                 }
             }
             .alert(store.notice ?? "", isPresented: Binding(get: { store.notice != nil },
@@ -44,7 +49,8 @@ private struct EditorPage: UIViewRepresentable {
         let view = WKWebView(frame: .zero, configuration: config)
         view.navigationDelegate = context.coordinator
         view.isOpaque = false
-        view.backgroundColor = .black
+        view.backgroundColor = UIColor(red: 8 / 255, green: 8 / 255, blue: 10 / 255, alpha: 1)
+        view.scrollView.backgroundColor = view.backgroundColor
         var page = URLComponents(url: api.base, resolvingAgainstBaseURL: false)!
         page.path = "/"
         page.queryItems = [URLQueryItem(name: "job", value: job)]

@@ -9,6 +9,22 @@ struct ConnectView: View {
     var body: some View {
         Form {
             Section {
+                VStack(spacing: 10) {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 22, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 56, height: 56)
+                        .background(Theme.brand, in: .rect(cornerRadius: 16))
+                    Text("Keemography").font(.title2.weight(.bold))
+                    Text("Connect to the video editor on your Mac.")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+            }
+            .listRowBackground(Color.clear)
+
+            Section {
                 TextField("your-mac.example.ts.net", text: $address)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -19,16 +35,24 @@ struct ConnectView: View {
             } footer: {
                 Text("It's shown in the Start Video Editor window on your Mac, next to \"On your phone\". Tailscale needs to be connected on this phone.")
             }
-            Section {
+            .listRowBackground(Theme.card)
+
+            if let error {
+                Section { ErrorLine(text: error) }
+                    .listRowBackground(Theme.card)
+            }
+        }
+        .themedList()
+        .safeAreaInset(edge: .bottom) {
+            BottomBar {
                 Button(action: connect) {
-                    HStack {
-                        Text("Connect")
-                        if busy { Spacer(); ProgressView() }
+                    HStack(spacing: 10) {
+                        if busy { ProgressView().tint(.white) }
+                        Text(busy ? "Connecting" : "Connect")
                     }
                 }
+                .buttonStyle(PrimaryButtonStyle())
                 .disabled(busy || address.isEmpty)
-            } footer: {
-                if let error { Text(error).foregroundStyle(.red) }
             }
         }
     }
