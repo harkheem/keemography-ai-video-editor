@@ -73,6 +73,19 @@ struct API {
         _ = try await send(r, as: Reply.self)
     }
 
+    /// The clips in a video's storyboard, in order. Used for the stills on the home screen.
+    struct PlanItem: Decodable { let id: String; let seconds: Double? }
+    struct PlanSummary: Decodable { let plan: [PlanItem] }
+
+    func planSummary(_ job: String) async throws -> PlanSummary {
+        try await send(URLRequest(url: url("/api/plan/\(job)")), as: PlanSummary.self)
+    }
+
+    /// A still frame of one storyboard clip.
+    func thumbURL(_ job: String, _ ref: String) -> URL {
+        url("/api/thumb/\(job)/\(ref)")
+    }
+
     // MARK: Requests
 
     private struct Problem: Decodable { let detail: String }
