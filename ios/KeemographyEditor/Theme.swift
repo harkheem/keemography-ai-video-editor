@@ -9,6 +9,20 @@ enum Theme {
     static let line = Color.white.opacity(0.06)
     static let brand = Color(red: 230 / 255, green: 57 / 255, blue: 57 / 255)
     static let softRed = Color(red: 1, green: 123 / 255, blue: 123 / 255)
+    static let brandLight = Color(red: 1, green: 92 / 255, blue: 80 / 255)
+    static let brandDeep = Color(red: 181 / 255, green: 40 / 255, blue: 40 / 255)
+
+    /// Near-black with a soft red glow in the top corner, for depth.
+    static var backdrop: some View {
+        ZStack {
+            background
+            RadialGradient(colors: [brand.opacity(0.30), .clear], center: .topLeading,
+                           startRadius: 0, endRadius: 460)
+            RadialGradient(colors: [Color(red: 0.35, green: 0.2, blue: 0.9).opacity(0.10), .clear],
+                           center: .topTrailing, startRadius: 0, endRadius: 360)
+        }
+        .ignoresSafeArea()
+    }
 
     static func statusColor(_ status: String) -> Color {
         switch status {
@@ -24,12 +38,21 @@ enum Theme {
 struct PrimaryButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
 
+    private var fill: AnyShapeStyle {
+        isEnabled
+            ? AnyShapeStyle(LinearGradient(colors: [Theme.brandLight, Theme.brand, Theme.brandDeep],
+                                           startPoint: .top, endPoint: .bottom))
+            : AnyShapeStyle(Theme.brand.opacity(0.35))
+    }
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(.body.weight(.semibold))
+            .font(.body.weight(.bold))
             .foregroundStyle(.white)
-            .frame(maxWidth: .infinity, minHeight: 54)
-            .background(Theme.brand.opacity(isEnabled ? 1 : 0.35), in: .rect(cornerRadius: 16))
+            .frame(maxWidth: .infinity, minHeight: 56)
+            .background(fill, in: .capsule)
+            .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
+            .shadow(color: Theme.brand.opacity(isEnabled ? 0.45 : 0), radius: 18, y: 8)
             .scaleEffect(configuration.isPressed ? 0.98 : 1)
             .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
     }
@@ -42,11 +65,14 @@ struct BottomBar<Content: View>: View {
     var body: some View {
         VStack(spacing: 8) { content }
             .padding(.horizontal, 16)
-            .padding(.top, 12)
+            .padding(.top, 28)
             .padding(.bottom, 8)
             .frame(maxWidth: .infinity)
-            .background(.ultraThinMaterial)
-            .overlay(alignment: .top) { Rectangle().fill(Theme.line).frame(height: 1) }
+            .background(
+                LinearGradient(colors: [Theme.background.opacity(0), Theme.background.opacity(0.92), Theme.background],
+                               startPoint: .top, endPoint: .bottom)
+                    .ignoresSafeArea()
+            )
     }
 }
 
@@ -84,6 +110,6 @@ extension View {
     /// Dark layered background for lists and forms.
     func themedList() -> some View {
         scrollContentBackground(.hidden)
-            .background(Theme.background)
+            .background(Theme.backdrop)
     }
 }
