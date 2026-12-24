@@ -14,6 +14,7 @@ struct EditorApp: App {
             }
             .environmentObject(store)
             .preferredColorScheme(.dark)
+            .tint(Theme.brand)
         }
         .onChange(of: phase) { _, new in
             switch new {
