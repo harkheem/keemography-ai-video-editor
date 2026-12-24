@@ -12,7 +12,23 @@ import {
   revisePlan,
   renderPlan,
   sendFeedback,
+  stillUploaded,
+  listJobs,
+  alertsSupported,
+  alertsOn,
+  turnOnAlerts,
 } from './api'
+
+// Set when this page is shown inside the iPhone app, which picks and uploads
+// clips itself and only uses the page for the storyboard and the result.
+const nativeApp = window.webkit?.messageHandlers?.keemo
+
+const JOB_KEY = 'keemo_current_job'
+const DRAFT_KEY = 'keemo_draft'
+
+function readJson(key) {
+  try { return JSON.parse(localStorage.getItem(key)) } catch { return null }
+}
 
 // ─── tiny helpers ───────────────────────────────────────────────────────────
 
@@ -116,6 +132,7 @@ function UploadZone({ clips, onAdd, onRemove }) {
   const [uploadLoaded, setUploadLoaded] = useState(0)
   const [uploadTotal, setUploadTotal] = useState(0)
   const [error, setError] = useState('')
+  const [waiting, setWaiting] = useState(false)   // connection lost, retrying by itself
   // Staged files: selected by user but not yet uploaded
   const [pending, setPending] = useState([])
 
@@ -165,13 +182,14 @@ function UploadZone({ clips, onAdd, onRemove }) {
         setUploadPct(pct)
         setUploadLoaded(loaded)
         setUploadTotal(total)
-      })
+      }, setWaiting)
       onAdd(result.clips)
       setPending([])
     } catch (e) {
       setError(e.message)
     } finally {
       setUploading(false)
+      setWaiting(false)
       setUploadPct(0)
     }
   }, [pending, onAdd])
@@ -202,7 +220,7 @@ function UploadZone({ clips, onAdd, onRemove }) {
         {uploading ? (
           <div className="space-y-2">
             <div className="flex justify-between text-xs text-[#888] mb-1">
-              <span>Uploading… {uploadPct}%</span>
+              <span>{waiting ? 'Connection lost, trying again…' : `Uploading… ${uploadPct}%`}</span>
               <span>{uploadTotal > 0 ? `${fmtBytes(uploadLoaded)} / ${fmtBytes(uploadTotal)}` : ''}</span>
             </div>
             <div className="w-full h-2 bg-[#1a1a1a] rounded-full overflow-hidden">
@@ -211,6 +229,9 @@ function UploadZone({ clips, onAdd, onRemove }) {
                 style={{ width: `${uploadPct}%` }}
               />
             </div>
+            <p className="text-[#666] text-xs">
+              Keep this page open. If it stops, choose the same clips again and it carries on.
+            </p>
           </div>
         ) : reading ? (
           <p className="text-[#888] text-sm animate-pulse">Reading files…</p>
@@ -813,7 +834,7 @@ function ResultPanel({ jobId }) {
         style={{ maxHeight: '340px' }}
       />
       <button
-        onClick={handleDownload}
+        onClick={nativeApp ? () => nativeApp.postMessage({ type: 'save', jobId }) : handleDownload}
         className={
           'block text-center w-full py-2.5 rounded-xl font-bold text-[#6de06d] ' +
           'bg-gradient-to-br from-[#0a1f0a] to-[#0e2e0e] border border-[#1a5c1a] ' +
@@ -821,7 +842,7 @@ function ResultPanel({ jobId }) {
           'transition-all cursor-pointer w-full'
         }
       >
-        📥 Download MP4
+        {nativeApp ? '📥 Save to Photos' : '📥 Download MP4'}
       </button>
       {dlError && (
         <p className="text-red-400 text-xs mt-2 text-center">{dlError}</p>
@@ -1118,6 +1139,62 @@ function StepBar({ step, onBack }) {
   )
 }
 
+// ─── Recent videos & alerts ──────────────────────────────────────────────────
+
+const STATUS_TEXT = {
+  uploading: 'Waiting for clips', pending: 'Starting', running: 'Editing',
+  planned: 'Storyboard ready', done: 'Ready', error: 'Needs attention',
+}
+
+function RecentVideos({ onOpen }) {
+  const [jobs, setJobs] = useState([])
+  useEffect(() => { listJobs().then(setJobs).catch(() => {}) }, [])
+  if (!jobs.length) return null
+  return (
+    <Panel className="mt-6">
+      <Label>Recent videos</Label>
+      <div className="space-y-1.5 mt-2">
+        {jobs.map((j) => (
+          <button key={j.job_id} onClick={() => onOpen(j.job_id)}
+            className="flex items-center justify-between gap-3 w-full text-left bg-[#0d0d0d] border border-[#1c1c1c] rounded-xl px-3 py-3 hover:border-[#e63939]">
+            <span className="text-[0.82rem] text-[#ddd] truncate">{j.title}</span>
+            <span className={'text-[0.72rem] flex-shrink-0 ' + (j.status === 'done' ? 'text-[#5ed85e]' : 'text-[#999]')}>
+              {STATUS_TEXT[j.status] || j.status}
+            </span>
+          </button>
+        ))}
+      </div>
+    </Panel>
+  )
+}
+
+function AlertsButton() {
+  const [state, setState] = useState('hidden') // hidden | off | busy | on
+  const [error, setError] = useState('')
+  useEffect(() => {
+    if (nativeApp || !alertsSupported()) return
+    alertsOn().then((on) => setState(on ? 'on' : 'off')).catch(() => {})
+  }, [])
+  if (state === 'hidden' || state === 'on') return null
+  const enable = async () => {
+    setState('busy')
+    setError('')
+    try {
+      await turnOnAlerts()
+      setState('on')
+    } catch (e) {
+      setError(e.message)
+      setState('off')
+    }
+  }
+  return (
+    <div className="mb-3">
+      <Btn onClick={enable} disabled={state === 'busy'} className="w-full py-3">🔔  Alert me when it's ready</Btn>
+      {error && <p className="text-[#e63939] text-xs mt-2">{error}</p>}
+    </div>
+  )
+}
+
 // ─── Main App ─────────────────────────────────────────────────────────────────
 
 const DEFAULT_SETTINGS = {
@@ -1158,9 +1235,40 @@ export default function App() {
   const [useStoryboard, setUseStoryboard] = useState(true)
   const [reviewPass, setReviewPass] = useState(false)
   const cleanupRef = useRef(null)
+  const followRef = useRef(0)      // which followJob call is current
+  const [restored, setRestored] = useState(false)
 
-  // ── Cleanup SSE on unmount ──────────────────────────────────────────────
-  useEffect(() => () => cleanupRef.current?.(), [])
+  // ── Pick up where the last visit left off ───────────────────────────────
+  useEffect(() => {
+    const asked = new URLSearchParams(window.location.search).get('job')
+    const saved = asked || localStorage.getItem(JOB_KEY)
+    if (asked) window.history.replaceState(null, '', '/')
+    if (saved) openJob(saved)
+
+    const draft = nativeApp ? null : readJson(DRAFT_KEY)
+    if (draft) {
+      if (draft.storyline) setStoryline(draft.storyline)
+      if (draft.settings) setSettings({ ...DEFAULT_SETTINGS, ...draft.settings })
+      stillUploaded(draft.clips || [])
+        .then((ok) => setClips((prev) => [...ok, ...prev]))
+        .catch(() => {})
+        .finally(() => setRestored(true))
+    } else {
+      setRestored(true)
+    }
+
+    const onMessage = (e) => e.data?.openJob && openJob(e.data.openJob)
+    navigator.serviceWorker?.addEventListener('message', onMessage)
+    return () => {
+      followRef.current++
+      cleanupRef.current?.()
+      navigator.serviceWorker?.removeEventListener('message', onMessage)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (restored && !nativeApp) localStorage.setItem(DRAFT_KEY, JSON.stringify({ clips, storyline, settings }))
+  }, [restored, clips, storyline, settings])
 
   // ── Clip management ─────────────────────────────────────────────────────
   const handleAddClips = (newClips) => setClips((prev) => [...prev, ...newClips])
@@ -1172,38 +1280,74 @@ export default function App() {
     setError(msg)
   }
 
-  // Follow a job's SSE stream until it finishes, pauses for the storyboard, or fails.
-  const followJob = (id) => {
+  // Show wherever a job has got to.
+  const showStatus = async (id, s) => {
+    setProgress(s.progress || 0)
+    setMessage(s.message || '')
+    if (s.status === 'error') {
+      if (s.has_plan) setPlanData(await getPlan(id))
+      fail(s.error || 'Job failed')
+    } else if (s.status === 'planned') {
+      setPlanData(await getPlan(id))
+      setJobStatus('planned')
+    } else if (s.status === 'done') {
+      if (s.clip_analysis?.length) setClipAnalysis(s.clip_analysis)
+      setReview(s.review || null)
+      setJobStatus('done')
+    } else {
+      setJobStatus('running')
+    }
+    return ['done', 'error', 'planned'].includes(s.status)
+  }
+
+  // Follow a job until it finishes, pauses for the storyboard, or fails.
+  // Losing the connection (locked phone, no signal) is not a failure: the job
+  // is still running on the server, so keep trying to reconnect.
+  const followJob = async (id) => {
     cleanupRef.current?.()
-    cleanupRef.current = streamEvents(
-      id,
-      (data) => {
-        if (typeof data.progress === 'number' && data.progress >= 0) setProgress(data.progress)
-        if (data.message) setMessage(data.message)
-      },
-      async (doneData) => {
-        if (doneData.status === 'error') {
-          fail(doneData.error || 'Job failed')
+    const mine = ++followRef.current
+    const current = () => followRef.current === mine
+    while (current()) {
+      try {
+        const s = await pollStatus(id)
+        if (!current()) return
+        if (await showStatus(id, s)) return
+        await new Promise((resolve) => {
+          const stop = streamEvents(id, (data) => {
+            if (typeof data.progress === 'number' && data.progress >= 0) setProgress(data.progress)
+            if (data.message) setMessage(data.message)
+          }, resolve, resolve)
+          cleanupRef.current = () => { stop(); resolve() }
+        })
+      } catch (e) {
+        if (!current()) return
+        if (e.gone) {
+          localStorage.removeItem(JOB_KEY)
+          fail(e.message)
           return
         }
-        if (doneData.status === 'planned') {
-          try {
-            setPlanData(await getPlan(id))
-            setJobStatus('planned')
-          } catch (e) {
-            fail(e.message)
-          }
-          return
-        }
-        setJobStatus(doneData.status)
-        try {
-          const s = await pollStatus(id)
-          if (s.clip_analysis?.length) setClipAnalysis(s.clip_analysis)
-          setReview(s.review || null)
-        } catch {}
-      },
-      (err) => fail(err.message)
-    )
+        setMessage('Reconnecting…')
+      }
+      await new Promise((r) => setTimeout(r, 1500))
+    }
+  }
+
+  const rememberJob = (id) => {
+    setJobId(id)
+    localStorage.setItem(JOB_KEY, id)
+  }
+
+  const openJob = (id) => {
+    setError('')
+    setPlanData(null)
+    setClipAnalysis([])
+    setReview(null)
+    setStartTime(null)
+    setMessage('Loading…')
+    setJobStatus('running')
+    setStep(3)
+    rememberJob(id)
+    followJob(id)
   }
 
   // ── Generate ─────────────────────────────────────────────────────────────
@@ -1237,7 +1381,7 @@ export default function App() {
         storyboard: useStoryboard,
         reviewPass,
       })
-      setJobId(job_id)
+      rememberJob(job_id)
       followJob(job_id)
     } catch (e) {
       fail(e.message)
@@ -1271,6 +1415,9 @@ export default function App() {
   }
 
   const resetJob = () => {
+    followRef.current++
+    cleanupRef.current?.()
+    localStorage.removeItem(JOB_KEY)
     setJobStatus(null)
     setJobId(null)
     setProgress(0)
@@ -1279,6 +1426,14 @@ export default function App() {
     setPlanData(null)
     setReview(null)
     setError('')
+  }
+
+  const startNew = () => {
+    if (nativeApp) return nativeApp.postMessage({ type: 'close' })
+    resetJob()
+    setClips([])
+    setStoryline('')
+    setStep(1)
   }
 
   const isRunning = jobStatus === 'running'
@@ -1296,7 +1451,7 @@ export default function App() {
       </header>
 
       {/* ── Step indicator ────────────────────────────────────────── */}
-      <StepBar step={step} onBack={(n) => setStep(n)} />
+      {!nativeApp && <StepBar step={step} onBack={(n) => { if (!isRunning) resetJob(); setStep(n) }} />}
 
       {/* ── Step content ──────────────────────────────────────────── */}
       <main className="max-w-[640px] mx-auto px-4 pb-20">
@@ -1329,6 +1484,7 @@ export default function App() {
             >
               Next: Configure →
             </Btn>
+            <RecentVideos onOpen={openJob} />
           </div>
         )}
 
@@ -1464,7 +1620,7 @@ export default function App() {
         {step === 3 && (
           <div>
             {/* Summary */}
-            {!isRunning && jobStatus !== 'done' && jobStatus !== 'planned' && (
+            {!isRunning && clips.length > 0 && jobStatus !== 'done' && jobStatus !== 'planned' && (
               <Panel>
                 <Label>Ready to generate</Label>
                 <div className="space-y-1.5 text-[0.82rem] text-[#999]">
@@ -1502,7 +1658,7 @@ export default function App() {
             )}
 
             {/* Generate button */}
-            {!isRunning && jobStatus !== 'done' && jobStatus !== 'planned' && (
+            {!isRunning && clips.length > 0 && jobStatus !== 'done' && jobStatus !== 'planned' && (
               <>
                 <Btn
                   primary
@@ -1535,6 +1691,19 @@ export default function App() {
                 startTime={startTime}
               />
             )}
+            {isRunning && jobId && (
+              <>
+                <AlertsButton />
+                <p className="text-[0.75rem] text-[#777] text-center">
+                  You can lock your phone or close this now. The editor keeps working.
+                </p>
+                {!nativeApp && (
+                  <div className="flex justify-center mt-3">
+                    <Btn onClick={startNew} className="text-xs px-3 py-1.5">Start another video</Btn>
+                  </div>
+                )}
+              </>
+            )}
 
             {/* Clip analysis */}
             {clipAnalysis.length > 0 && (
@@ -1555,7 +1724,7 @@ export default function App() {
                     🎞  Edit storyboard & re-render
                   </Btn>
                 </div>
-                <div className="flex gap-3 mt-4">
+                {clips.length > 0 && <div className="flex gap-3 mt-4">
                   <Btn
                     primary
                     onClick={handleGenerate}
@@ -1569,10 +1738,10 @@ export default function App() {
                   >
                     ✏️  Edit & Regenerate
                   </Btn>
-                </div>
+                </div>}
                 <div className="flex justify-center mt-3">
                   <button
-                    onClick={() => { resetJob(); setStep(1); setClips([]) }}
+                    onClick={startNew}
                     className="text-xs text-[#555] hover:text-[#aaa] transition-colors cursor-pointer"
                   >
                     ↩ Start new video
@@ -1589,15 +1758,21 @@ export default function App() {
                     🎞  Back to storyboard
                   </Btn>
                 )}
-                <Btn primary onClick={handleGenerate} className="flex-1 py-3">
-                  🔄  Try Again
-                </Btn>
-                <Btn
-                  onClick={() => { resetJob(); setStep(2) }}
-                  className="flex-1 py-3"
-                >
-                  ✏️  Edit & Retry
-                </Btn>
+                {clips.length > 0 ? (
+                  <>
+                    <Btn primary onClick={handleGenerate} className="flex-1 py-3">
+                      🔄  Try Again
+                    </Btn>
+                    <Btn
+                      onClick={() => { resetJob(); setStep(2) }}
+                      className="flex-1 py-3"
+                    >
+                      ✏️  Edit & Retry
+                    </Btn>
+                  </>
+                ) : (
+                  <Btn primary onClick={startNew} className="flex-1 py-3">Start new video</Btn>
+                )}
               </div>
             )}
           </div>

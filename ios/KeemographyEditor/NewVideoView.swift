@@ -1,0 +1,212 @@
+import Photos
+import PhotosUI
+import SwiftUI
+
+struct NewVideoView: View {
+    @EnvironmentObject private var store: Store
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var settings = VideoSettings()
+    @State private var picked: [PhotosPickerItem] = []
+    @State private var files: [URL] = []            // videos chosen in the Files app
+    @State private var music: URL?
+    @State private var choosingFiles = false
+    @State private var choosingMusic = false
+    @State private var work: Task<Void, Never>?
+    @State private var step = ""
+    @State private var error: String?
+    @State private var photosSize: Int64?           // nil until known, or if Photos access is off
+    @State private var freeSpace = Files.freeSpace
+
+    /// Space the phone needs for everything chosen, once all the sizes are known.
+    private var needed: Int64? {
+        guard clipCount > 0, picked.isEmpty || photosSize != nil else { return nil }
+        let chosen = files + (music.map { [$0] } ?? [])
+        return (picked.isEmpty ? 0 : photosSize ?? 0) + chosen.reduce(0) { $0 + Files.size(of: $1) }
+    }
+    private var missing: Int64 { max(0, (needed ?? 0) + Files.spareSpace - freeSpace) }
+    private var tooBig: Bool { needed != nil && missing > 0 }
+
+    private var clipCount: Int { picked.count + files.count }
+    private var story: String { settings.story.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    PhotosPicker(selection: $picked, maxSelectionCount: 300, matching: .videos,
+                                 preferredItemEncoding: .current, photoLibrary: .shared()) {
+                        LabeledContent("From Photos", value: picked.isEmpty ? "Choose" : "\(picked.count)")
+                    }
+                    Button { choosingFiles = true } label: {
+                        LabeledContent("From Files", value: files.isEmpty ? "Choose" : "\(files.count)")
+                    }
+                    .fileImporter(isPresented: $choosingFiles, allowedContentTypes: [.movie],
+                                  allowsMultipleSelection: true) { result in
+                        if case .success(let urls) = result { files = urls }
+                    }
+                } header: { Text("Clips") } footer: { spaceNote }
+                Section {
+                    TextField("A golden-hour photoshoot, raw and emotional", text: $settings.story, axis: .vertical)
+                        .lineLimit(3...6)
+                } header: { Text("Story") } footer: { Text("The editor uses this to pick and order your clips.") }
+                Section("Style") {
+                    Picker("Tone", selection: $settings.tone) {
+                        ForEach(VideoSettings.tones, id: \.self) { Text($0) }
+                    }
+                    Stepper("Length: \(settings.seconds) seconds", value: $settings.seconds, in: 15...180, step: 5)
+                    Picker("Shape", selection: $settings.aspect) {
+                        ForEach(VideoSettings.aspects, id: \.self) { Text($0 == "auto" ? "Automatic" : $0).tag($0) }
+                    }
+                    Toggle("Opening title", isOn: $settings.openingTitle)
+                }
+                Section("Sound") {
+                    Button { choosingMusic = true } label: {
+                        LabeledContent("Music", value: music?.lastPathComponent ?? "None")
+                    }
+                    .fileImporter(isPresented: $choosingMusic, allowedContentTypes: [.audio]) { result in
+                        if case .success(let url) = result { music = url }
+                    }
+                    if music != nil { Button("Remove music", role: .destructive) { music = nil } }
+                    Toggle("Keep the clips' own sound", isOn: $settings.keepOriginalAudio)
+                }
+                Section {
+                    Toggle("Let me review the storyboard first", isOn: $settings.storyboard)
+                    Toggle("Extra AI review", isOn: $settings.aiReview)
+                    Toggle("Upload on mobile data", isOn: $settings.useMobileData)
+                } footer: {
+                    Text(settings.storyboard
+                         ? "Your Mac stops for your OK before it makes the final video."
+                         : "Your Mac goes straight to the finished video.")
+                }
+                if let error { Section { Text(error).foregroundStyle(.red) } }
+            }
+            .disabled(work != nil)
+            .navigationTitle("New video")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { work?.cancel(); dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Start", action: start).disabled(clipCount == 0 || story.isEmpty || work != nil || tooBig)
+                }
+            }
+            .overlay {
+                if work != nil {
+                    VStack(spacing: 14) {
+                        ProgressView()
+                        Text(step).font(.headline)
+                        Text("Keep the app open for this part. After it, you can lock your phone.")
+                            .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    }
+                    .padding(24)
+                    .background(.regularMaterial, in: .rect(cornerRadius: 18))
+                    .padding(32)
+                }
+            }
+        }
+        .interactiveDismissDisabled(work != nil)
+        .task(id: picked) {
+            photosSize = nil
+            freeSpace = Files.freeSpace
+            if !picked.isEmpty { photosSize = await sizeInPhotos(picked.map(\.itemIdentifier)) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            freeSpace = Files.freeSpace      // you may have just cleared some
+        }
+    }
+
+    @ViewBuilder private var spaceNote: some View {
+        if let needed {
+            if tooBig {
+                Text("These need \(Files.text(needed + Files.spareSpace)) of free space and your phone has \(Files.text(freeSpace)). Free up \(Files.text(missing)) more, or pick fewer clips.")
+                    .foregroundStyle(.red)
+            } else {
+                Text("These clips take \(Files.text(needed)) while they upload. Your phone has \(Files.text(freeSpace)) free. The space comes back as they're sent.")
+            }
+        } else if clipCount > 0 {
+            Text("Your phone has \(Files.text(freeSpace)) free. To see how much your clips need, allow access to Photos in the Settings app.")
+        }
+    }
+
+    /// Total size of the picked videos. The picker itself doesn't tell, so this needs Photos access.
+    private func sizeInPhotos(_ ids: [String?]) async -> Int64? {
+        let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+        guard status == .authorized || status == .limited else { return nil }
+        let wanted = ids.compactMap { $0 }
+        return await Task.detached {
+            let found = PHAsset.fetchAssets(withLocalIdentifiers: wanted, options: nil)
+            guard found.count == ids.count else { return nil }      // some are outside limited access
+            var total: Int64 = 0
+            found.enumerateObjects { asset, _, _ in
+                let videos = PHAssetResource.assetResources(for: asset)
+                    .filter { [.video, .fullSizeVideo].contains($0.type) }
+                total += videos.map { ($0.value(forKey: "fileSize") as? Int64) ?? 0 }.max() ?? 0
+            }
+            return total > 0 ? total : nil
+        }.value
+    }
+
+    private func start() {
+        error = nil
+        step = "Checking your Mac"
+        var chosen = settings
+        chosen.story = story
+        work = Task {
+            UIApplication.shared.isIdleTimerDisabled = true
+            var ready: [Upload] = []
+            do {
+                _ = try await store.api?.jobs()
+                for (n, item) in picked.enumerated() {
+                    step = "Preparing clip \(n + 1) of \(clipCount)"
+                    guard let video = try await item.loadTransferable(type: PickedVideo.self) else {
+                        throw AppError("One of the clips couldn't be opened.")
+                    }
+                    ready.append(try await prepare(video.url))
+                }
+                for (n, file) in files.enumerated() {
+                    step = "Preparing clip \(picked.count + n + 1) of \(clipCount)"
+                    ready.append(try await prepare(copied(file)))
+                }
+                var song: Upload?
+                if let music {
+                    step = "Preparing music"
+                    song = try await prepare(copied(music))
+                    ready.append(song!)
+                }
+                try Task.checkCancellation()
+                step = "Starting upload"
+                try await store.start(chosen, clips: song == nil ? ready : Array(ready.dropLast()), music: song)
+                dismiss()
+            } catch {
+                ready.forEach { Files.remove(Files.folder($0.id)) }
+                freeSpace = Files.freeSpace
+                if Files.isOutOfSpace(error) {
+                    let done = ready.reduce(0) { $0 + $1.size }
+                    self.error = "Your phone ran out of space after \(ready.count) of \(clipCount) clips (\(Files.text(done))). It has \(Files.text(freeSpace)) free now. "
+                        + (tooBig ? "Free up \(Files.text(missing)) more, or pick fewer clips." : "Free up some space or pick fewer clips.")
+                } else if !(error is CancellationError) {
+                    self.error = error.localizedDescription
+                }
+            }
+            UIApplication.shared.isIdleTimerDisabled = false
+            work = nil
+        }
+    }
+
+    private func copied(_ url: URL) throws -> URL {
+        let allowed = url.startAccessingSecurityScopedResource()
+        defer { if allowed { url.stopAccessingSecurityScopedResource() } }
+        return try Files.importCopy(of: url)
+    }
+
+    /// Splits off the main thread, then removes the temporary copy.
+    private func prepare(_ url: URL) async throws -> Upload {
+        let splitting = Task.detached(priority: .userInitiated) {
+            defer { Files.remove(url.deletingLastPathComponent()) }
+            return try Files.split(url)
+        }
+        return try await withTaskCancellationHandler { try await splitting.value } onCancel: { splitting.cancel() }
+    }
+}

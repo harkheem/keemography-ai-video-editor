@@ -114,6 +114,12 @@ Run the tests (ffmpeg required for the integration tests):
 | Method | Path | Description |
 |---|---|---|
 | `POST` | `/api/upload/chunk`, `/api/upload/finalize` | Chunked clip upload |
+| `POST` | `/api/uploads` | Start or resume an upload; returns the parts already received |
+| `PUT` | `/api/uploads/{id}/parts/{n}` | Send one part (any order, safe to repeat) |
+| `POST` | `/api/projects` | Queue a video before its clips arrive; editing starts when the last one lands |
+| `GET` | `/api/jobs` | Recent videos for this browser or phone |
+| `GET` | `/api/wait/{job_id}` | Answers once the job stops running |
+| `GET`/`POST` | `/api/push/key`, `/api/push/subscribe` | "Your video is ready" alerts |
 | `POST` | `/api/upload/music` | Upload music; returns analysis with suggested trim and drops |
 | `POST` | `/api/fetch-url` | Download a clip from a URL |
 | `POST` | `/api/generate` | Start a job. New fields: `storyboard`, `review_pass`, `aspect` |
@@ -146,3 +152,17 @@ Plan items are referenced as `c7` (clip 7's best window) or `c7.m1` (moment 1 of
 - Never commit `.env` or API keys. Job records on disk never contain API keys.
 - Generation only reads files the server created in its temp dir; storyboard requests reference clips by ref, never by path.
 - Uploaded files are swept two hours after their job is evicted.
+
+## Using it from a phone
+
+Serve the editor over HTTPS (for example `tailscale serve --bg 8000`) and open that address on the phone.
+Uploads resume after a dropped connection, and a running job can be reopened after the page is closed.
+On iPhone, add the page to the Home Screen first to get "video ready" alerts.
+
+`KEEP_HOURS` (default 2) sets how long finished videos stay available.
+
+### iPhone app
+
+`ios/KeemographyEditor.xcodeproj` (iOS 17+, Xcode 16+) uploads clips while the phone is locked.
+Open it in Xcode, pick your team under Signing & Capabilities, choose your iPhone and press Run.
+On first launch, enter the HTTPS address above.

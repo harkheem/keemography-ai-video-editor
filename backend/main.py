@@ -44,6 +44,8 @@ from app_utils import (  # noqa: F401
 )
 from editor import generate_video
 from scoring import score_clips_with_story
+import push
+from uploads import AUDIO_EXTS, UploadError, UploadStore, valid_id
 
 # ── Load env ─────────────────────────────────────────────────────────────────
 # override=True: .env is the source of truth for this app's config. Without
@@ -130,7 +132,23 @@ _jobs: Dict[str, Dict[str, Any]] = {}
 _jobs_lock = threading.Lock()
 _job_secrets: Dict[str, str] = {}
 _PERSIST_SKIP = {"events"}
-_JOB_TTL_SEC = {"done": 2 * 3600, "error": 2 * 3600, "planned": 12 * 3600}
+
+
+def _keep_seconds() -> int:
+    """How long finished and failed videos stay available (KEEP_HOURS, default 2)."""
+    try:
+        return int(max(1.0, float(os.getenv("KEEP_HOURS", "2"))) * 3600)
+    except ValueError:
+        return 2 * 3600
+
+
+_JOB_TTL_SEC = {
+    "done": _keep_seconds(), "error": _keep_seconds(),
+    "planned": max(12 * 3600, _keep_seconds()),
+    "uploading": 3 * 24 * 3600,     # clips still on their way from a phone
+}
+_UPLOAD_TTL_SEC = 24 * 3600
+_uploads = UploadStore()
 
 
 def _jobs_dir() -> str:
@@ -203,9 +221,8 @@ _load_persisted_jobs()
 
 
 def _temp_sweeper() -> None:
-    """Every 30 min: evict expired jobs (done/error after 2 h, storyboards
-    after 12 h) and delete orphaned temp media older than 2 h that no live
-    job still references."""
+    """Every 30 min: evict expired jobs (see _JOB_TTL_SEC) and delete orphaned
+    temp media older than 2 h that no live job still references."""
     import glob
     while True:
         time.sleep(30 * 60)
@@ -220,7 +237,9 @@ def _temp_sweeper() -> None:
                 for jid in stale:
                     job = _jobs.pop(jid, None) or {}
                     _job_secrets.pop(jid, None)
-                    for p in (job.get("thumbs") or {}).values():
+                    for p in [job.get("result_path"), *(job.get("thumbs") or {}).values()]:
+                        if not p:
+                            continue
                         try:
                             os.remove(p)
                         except OSError:
@@ -237,6 +256,7 @@ def _temp_sweeper() -> None:
                         if job.get(key):
                             protected.add(job[key])
                     protected.update(job.get("clip_paths", []))
+                    protected.update(job.get("upload_ids", []))
             cutoff = now - 2 * 3600
             removed = 0
             for pattern in ("*.mp4", "*.MP4", "*.mov", "*.MOV", "*.wav", "*.mp3", "*.jpg"):
@@ -249,6 +269,7 @@ def _temp_sweeper() -> None:
                             removed += 1
                     except Exception:
                         pass
+            removed += _uploads.sweep(protected, _UPLOAD_TTL_SEC)
             if removed:
                 logging.info("[SWEEP] Removed %d orphaned temp file(s)", removed)
         except Exception as _sweep_exc:
@@ -447,6 +468,61 @@ async def finalize_upload(body: dict):
     if len(entry["received"]) != entry["total"]:
         raise HTTPException(400, f"Incomplete upload: got {len(entry['received'])}/{entry['total']} chunks")
     return {"name": entry["filename"], "path": entry["path"], "size": entry["size"]}
+
+
+def _upload_call(fn, *args):
+    try:
+        return fn(*args)
+    except UploadError as e:
+        raise HTTPException(e.status, e.message)
+
+
+@app.post("/api/uploads")
+async def create_upload(body: dict):
+    """Register a resumable upload. Safe to repeat: returns the parts already here."""
+    try:
+        size, part_size = int(body.get("size") or 0), int(body.get("part_size") or 0)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "size and part_size must be numbers")
+    return _upload_call(_uploads.create, body.get("upload_id"), str(body.get("filename") or ""),
+                        size, part_size, str(body.get("session_id") or ""))
+
+
+@app.get("/api/uploads/{upload_id}")
+async def upload_state(upload_id: str, session_id: Optional[str] = None):
+    return _upload_call(_uploads.get, upload_id, session_id)
+
+
+@app.put("/api/uploads/{upload_id}/parts/{index}")
+async def upload_part(upload_id: str, index: int, request: Request, session_id: Optional[str] = None):
+    """Store one part (raw bytes) at its place in the file."""
+    from starlette.requests import ClientDisconnect
+    path, offset, length = _upload_call(_uploads.part_slot, upload_id, session_id, index)
+    if _uploads.is_received(upload_id, index):
+        # A repeat of a finished part: accept it without touching the file,
+        # which a running job may already be reading.
+        async for _ in request.stream():
+            pass
+        return _upload_call(_uploads.get, upload_id, session_id)
+    written = 0
+    try:
+        with open(path, "r+b") as f:
+            f.seek(offset)
+            async for chunk in request.stream():
+                if written + len(chunk) > length:
+                    raise HTTPException(400, "Part is larger than expected")
+                await asyncio.to_thread(f.write, chunk)
+                written += len(chunk)
+    except ClientDisconnect:
+        raise HTTPException(408, "Connection dropped, please resend this part")
+    except FileNotFoundError:
+        raise HTTPException(404, "Upload not found")
+    if written != length:
+        raise HTTPException(400, f"Incomplete part: got {written} of {length} bytes")
+    state = _upload_call(_uploads.mark, upload_id, index)
+    if state["complete"]:
+        _start_ready_projects()
+    return state
 
 
 @app.post("/api/upload/clips")
@@ -752,6 +828,21 @@ def _render(job_id: str) -> None:
          } for e in plan])
 
 
+_ALERTS = {
+    "planned": ("Storyboard ready", "Tap to review it and start the render."),
+    "done": ("Your video is ready", "Tap to watch and save it."),
+    "error": ("Your video needs attention", "Something went wrong. Tap to see what happened."),
+}
+
+
+def _alert(job_id: str) -> None:
+    with _jobs_lock:
+        job = _jobs.get(job_id) or {}
+        status, owner = job.get("status"), job.get("owner_session")
+    if status in _ALERTS and owner:
+        push.notify(owner, job_id, *_ALERTS[status])
+
+
 def _job_thread(job_id: str, phase: str) -> None:
     """Background thread wrapper: runs analyse and/or render with error capture."""
     try:
@@ -759,14 +850,25 @@ def _job_thread(job_id: str, phase: str) -> None:
             params = dict(_jobs[job_id]["params"])
         if phase == "analyze":
             _set(job_id, status="running")
+            if params.get("music_path") and params.pop("music_auto_trim", False):
+                from editor import analyze_music_for_trim
+                _emit(job_id, 3, "Finding the best part of the song…")
+                trim = analyze_music_for_trim(
+                    params["music_path"], target_duration_sec=float(params["target_duration_sec"])) or {}
+                if trim.get("duration"):
+                    params["music_start_sec"] = trim.get("suggested_start") or 0.0
+                    params["music_end_sec"] = trim.get("suggested_end")
+                _set(job_id, params=params)
             _analyze(job_id, params, _job_secrets.get(job_id) or _get_env_key())
             if params.get("storyboard"):
                 _emit(job_id, 67, "Storyboard ready — review it before rendering")
                 _set(job_id, status="planned", ended_at=time.time())
+                _alert(job_id)
                 return
         else:
             _set(job_id, status="running")
         _render(job_id)
+        _alert(job_id)
     except BrokenPipeError:
         with _jobs_lock:
             rp = (_jobs.get(job_id) or {}).get("result_path")
@@ -778,6 +880,7 @@ def _job_thread(job_id: str, phase: str) -> None:
         import traceback
         logging.error("[JOB %s] ERROR:\n%s", job_id, traceback.format_exc())
         _fail(job_id, str(e))
+        _alert(job_id)
 
 
 def _run_job(job_id: str, params: dict) -> None:
@@ -787,6 +890,29 @@ def _run_job(job_id: str, params: dict) -> None:
     if params.get("api_key"):
         _job_secrets[job_id] = params["api_key"]
     _job_thread(job_id, "analyze")
+
+
+def _blank_job(params: dict, session_id: Optional[str], **extra) -> dict:
+    return {
+        "status": "pending",
+        "progress": 0,
+        "message": "Queued…",
+        "result_path": None,
+        "filename": None,
+        "error": None,
+        "events": [],
+        "clip_analysis": [],
+        "owner_session": session_id,
+        "created_at": time.time(),
+        "clip_paths": params["clip_paths"],      # protects inputs from the temp sweeper
+        "music_path": params["music_path"],
+        "params": params,
+        "thumbs": {},
+        **extra,
+    }
+
+
+_ASPECTS = ("auto", "16:9", "9:16", "1:1", "4:5")
 
 
 @app.post("/api/generate")
@@ -822,7 +948,7 @@ async def start_generate(
         raise HTTPException(400, "Invalid music path")
     if not storyline.strip():
         raise HTTPException(400, "storyline is required")
-    if aspect not in ("auto", "16:9", "9:16", "1:1", "4:5"):
+    if aspect not in _ASPECTS:
         raise HTTPException(400, "aspect must be auto, 16:9, 9:16, 1:1 or 4:5")
 
     job_id = str(uuid.uuid4())
@@ -844,27 +970,124 @@ async def start_generate(
         "aspect": aspect,
     }
     with _jobs_lock:
-        _jobs[job_id] = {
-            "status": "pending",
-            "progress": 0,
-            "message": "Queued…",
-            "result_path": None,
-            "filename": None,
-            "error": None,
-            "events": [],
-            "clip_analysis": [],
-            "owner_session": session_id,
-            "created_at": time.time(),
-            "clip_paths": paths,      # protects inputs from the temp sweeper
-            "music_path": music_path,
-            "params": params,
-            "thumbs": {},
-        }
+        _jobs[job_id] = _blank_job(params, session_id)
     if api_key:
         _job_secrets[job_id] = api_key
     _persist(job_id)
     threading.Thread(target=_job_thread, args=(job_id, "analyze"), daemon=True).start()
     return {"job_id": job_id}
+
+
+def _start_ready_projects() -> None:
+    """Start every waiting project whose clips have all arrived. The phone
+    doesn't have to be awake, or even connected, for this."""
+    with _jobs_lock:
+        waiting = [(jid, j["owner_session"], list(j["upload_ids"]), j.get("music_upload_id"))
+                   for jid, j in _jobs.items() if j.get("status") == "uploading"]
+    for jid, owner, clip_ids, music_id in waiting:
+        try:
+            clips = [_uploads.get(u, owner) for u in clip_ids]
+            music = _uploads.get(music_id, owner) if music_id else None
+        except UploadError:
+            continue
+        if not all(u["complete"] for u in clips) or (music and not music["complete"]):
+            continue
+        with _jobs_lock:
+            job = _jobs.get(jid)
+            if not job or job["status"] != "uploading":
+                continue                      # another request got here first
+            paths = [u["path"] for u in clips]
+            music_path = music["path"] if music else None
+            job.update(status="pending", message="Queued…", clip_paths=paths, music_path=music_path,
+                       params={**job["params"], "clip_paths": paths, "music_path": music_path,
+                               "music_auto_trim": bool(music)})
+        _persist(jid)
+        threading.Thread(target=_job_thread, args=(jid, "analyze"), daemon=True).start()
+
+
+@app.post("/api/projects")
+async def create_project(body: dict):
+    """Queue a video before its clips have arrived. Editing starts by itself
+    once the last clip is in. Safe to repeat with the same project_id."""
+    project_id, session_id = body.get("project_id"), str(body.get("session_id") or "")
+    if not valid_id(project_id) or not session_id:
+        raise HTTPException(400, "project_id and session_id are required")
+    with _jobs_lock:
+        existing = _jobs.get(project_id)
+    if existing:
+        if not _check_job_owner(existing, session_id):
+            raise HTTPException(409, "This project_id is already used")
+        return {"job_id": project_id}
+
+    storyline = str(body.get("storyline") or "").strip()
+    clip_ids, music_id = body.get("upload_ids"), body.get("music_upload_id")
+    aspect = body.get("aspect") or "auto"
+    if not storyline:
+        raise HTTPException(400, "storyline is required")
+    if aspect not in _ASPECTS:
+        raise HTTPException(400, "aspect must be auto, 16:9, 9:16, 1:1 or 4:5")
+    if not isinstance(clip_ids, list) or not clip_ids or len(clip_ids) > 500:
+        raise HTTPException(400, "At least one clip is required")
+    for u in clip_ids:
+        if os.path.splitext(_upload_call(_uploads.get, u, session_id)["path"])[1] in AUDIO_EXTS:
+            raise HTTPException(400, "Clips must be videos")
+    if music_id:
+        if os.path.splitext(_upload_call(_uploads.get, music_id, session_id)["path"])[1] not in AUDIO_EXTS:
+            raise HTTPException(400, "Music must be an audio file")
+    try:
+        target = int(body.get("target_duration_sec") or 45)
+        transition = float(body.get("transition_duration", 0.3))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Durations must be numbers")
+    params = {
+        "clip_paths": [], "storyline": storyline, "tone": str(body.get("tone") or "Cinematic"),
+        "target_duration_sec": target, "transition_duration": transition,
+        "mix_original_audio": bool(body.get("mix_original_audio", False)),
+        "show_opening_card": bool(body.get("show_opening_card", True)),
+        "music_path": None, "music_start_sec": 0.0, "music_end_sec": None,
+        "priority_keywords": [], "exclude_keywords": [],
+        "storyboard": bool(body.get("storyboard", False)),
+        "review_pass": bool(body.get("review_pass", False)), "aspect": aspect,
+    }
+    job = _blank_job(params, session_id, upload_ids=clip_ids, music_upload_id=music_id)
+    job.update(status="uploading", message="Waiting for your clips…")
+    with _jobs_lock:
+        _jobs.setdefault(project_id, job)
+    _persist(project_id)
+    _start_ready_projects()
+    return {"job_id": project_id}
+
+
+@app.get("/api/jobs")
+async def list_jobs(session_id: Optional[str] = None):
+    """This phone's or browser's recent videos, newest first."""
+    with _jobs_lock:
+        mine = [(jid, dict(j)) for jid, j in _jobs.items() if _check_job_owner(j, session_id)]
+    mine.sort(key=lambda x: x[1].get("created_at", 0), reverse=True)
+    return {"jobs": [{
+        "job_id": jid, "status": j["status"], "progress": j.get("progress", 0),
+        "message": j.get("message", ""), "error": j.get("error"),
+        "title": j.get("title") or (j.get("params") or {}).get("storyline", "")[:80],
+        "created_at": j.get("created_at"),
+    } for jid, j in mine[:30]]}
+
+
+@app.get("/api/push/key")
+async def push_key():
+    try:
+        return {"key": await asyncio.to_thread(push.public_key)}
+    except Exception as e:
+        logging.warning("[PUSH] unavailable: %r", e)
+        raise HTTPException(503, "Alerts are not available")
+
+
+@app.post("/api/push/subscribe")
+async def push_subscribe(body: dict):
+    try:
+        push.subscribe(str(body.get("session_id") or ""), body.get("subscription"))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True}
 
 
 def _owned_job(job_id: str, session_id: Optional[str]) -> dict:
@@ -1073,6 +1296,32 @@ async def job_events(job_id: str, session_id: Optional[str] = None):
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
+@app.get("/api/wait/{job_id}")
+async def wait_for_job(job_id: str, session_id: Optional[str] = None):
+    """Answer once the job stops running. The iPhone app leaves this request
+    with iOS, which wakes the app when the answer arrives. Spaces sent in the
+    meantime keep the connection open and are ignored by JSON readers."""
+    _owned_job(job_id, session_id)
+
+    async def _hold():
+        quiet = 0.0
+        while True:
+            with _jobs_lock:
+                job = _jobs.get(job_id)
+                status = job["status"] if job else "error"
+            if status in _TERMINAL:
+                yield json.dumps({"job_id": job_id, "status": status})
+                return
+            await asyncio.sleep(1)
+            quiet += 1
+            if quiet >= 20:
+                yield " "
+                quiet = 0.0
+
+    return StreamingResponse(_hold(), media_type="application/json",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
 @app.get("/api/download/{job_id}")
 async def download_result(job_id: str, session_id: Optional[str] = None):
     job = _owned_job(job_id, session_id)
@@ -1106,6 +1355,9 @@ async def delete_job(job_id: str, session_id: Optional[str] = None):
 # =============================================================================
 #  HEALTH
 # =============================================================================
+
+_start_ready_projects()     # clips may have finished arriving just before a restart
+
 
 @app.get("/api/health")
 async def health():
