@@ -1,20 +1,17 @@
 # llm.py
-"""One place for OpenAI JSON chat calls.
+"""One place for JSON chat calls, to either the paid GPT models or the free AI
+on this computer.
 
-Every editorial LLM call in the app (story plan, story-fit, arc pass,
-storyboard revision) wants the same thing: a JSON object back, with a token
-budget that scales with the input, on a model that can be swapped by env var.
+Every editorial call in the app (looking at clips, story plan, story-fit, arc
+pass, storyboard revision, titles) wants the same thing: a JSON object back.
 
-Model selection (env):
-  ARC_MODEL    — the editorial arc pass + storyboard revisions (the most
-                 important decisions in the pipeline; point this at the
-                 strongest reasoning model you have access to)
-  PLAN_MODEL   — story plan + story-fit scoring (cheap, batched)
-Both default to gpt-4o so behaviour is unchanged without configuration.
+Which AI runs is decided by the api_key: local_ai.LOCAL_KEY means the free one
+(see local_ai.py), anything else is an OpenAI key.
 
-Reasoning-family models (o-series, gpt-5*) reject `temperature` and spend
-part of the completion budget on hidden reasoning, so they get no
-temperature and a larger budget automatically.
+GPT models (env):
+  VISION_MODEL  looks at the clips (the most calls, and where quality shows)
+  ARC_MODEL     arc pass, storyboard revisions, titles
+  PLAN_MODEL    story plan and story-fit scoring
 """
 
 import json
@@ -22,18 +19,25 @@ import os
 import re
 from typing import Any, Dict, List, Optional
 
-DEFAULT_MODEL = "gpt-4o"
+import local_ai
+
+DEFAULT_MODEL = "gpt-6.2-sol"
+DEFAULT_VISION_MODEL = "gpt-6.3-astra"
 
 
 def model_for(purpose: str) -> str:
+    if purpose == "vision":
+        return os.getenv("VISION_MODEL") or DEFAULT_VISION_MODEL
     if purpose == "arc":
         return os.getenv("ARC_MODEL") or DEFAULT_MODEL
     return os.getenv("PLAN_MODEL") or DEFAULT_MODEL
 
 
 def is_reasoning_model(model: str) -> bool:
+    """Models that think before answering: the o-series and GPT-5 onwards."""
     m = (model or "").lower()
-    return bool(re.match(r"^(o\d|gpt-5)", m))
+    gpt = re.match(r"^gpt-(\d+)", m)
+    return bool(re.match(r"^o\d", m)) or bool(gpt and int(gpt.group(1)) >= 5)
 
 
 def chat_json(
@@ -43,12 +47,17 @@ def chat_json(
     max_tokens: int = 800,
     temperature: float = 0.0,
     model: Optional[str] = None,
+    schema: Optional[dict] = None,
 ) -> Dict[str, Any]:
     """Run a JSON-mode chat completion and return the parsed object.
 
-    Raises on transport errors or unparseable output — callers own their
-    fallback behaviour.
+    Raises on transport errors or unparseable output; callers own their
+    fallback behaviour. *schema* is enforced by the free AI only.
     """
+    if local_ai.is_local(api_key):
+        # Roomy, because it's free and some models think first even when told not to.
+        return _parse(local_ai.chat(messages, max_tokens * 2 + 3000, temperature, schema))
+
     from openai import OpenAI  # imported lazily so tests can patch openai.OpenAI
 
     client = OpenAI(api_key=api_key)
@@ -59,15 +68,19 @@ def chat_json(
         "response_format": {"type": "json_object"},
     }
     if is_reasoning_model(model):
-        # Hidden reasoning tokens count against the budget.
-        kwargs["max_completion_tokens"] = int(max_tokens * 4)
+        # Hidden thinking counts against the budget, and these models reject
+        # temperature and max_tokens.
+        kwargs["max_completion_tokens"] = int(max_tokens * 4 + 2000)
+        kwargs["reasoning_effort"] = "medium" if purpose == "arc" else "low"
     else:
         kwargs["max_tokens"] = int(max_tokens)
         kwargs["temperature"] = temperature
     response = client.chat.completions.create(**kwargs)
-    choice = response.choices[0]
-    content = (choice.message.content or "").strip()
-    content = re.sub(r"^```[a-z]*\n?", "", content).rstrip("`").strip()
+    return _parse(response.choices[0].message.content)
+
+
+def _parse(content: Optional[str]) -> Dict[str, Any]:
+    content = re.sub(r"^```[a-z]*\n?", "", (content or "").strip()).rstrip("`").strip()
     parsed = json.loads(content or "{}")
     if not isinstance(parsed, dict):
         raise ValueError("LLM returned non-object JSON")

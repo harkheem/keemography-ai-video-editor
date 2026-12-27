@@ -61,10 +61,15 @@ struct API {
             "review_pass": s.aiReview, "mix_original_audio": s.keepOriginalAudio,
             "show_opening_card": s.openingTitle, "upload_ids": clips,
             "title_text": s.openingTitle && !s.aiTitle ? s.title : "",
+            "engine": s.engine,
         ]
         if let music { body["music_upload_id"] = music }
         struct Reply: Decodable { let job_id: String }
         _ = try await post("/api/projects", body, as: Reply.self)
+    }
+
+    func engines() async throws -> Engines {
+        try await send(URLRequest(url: url("/api/engines")), as: Engines.self)
     }
 
     func delete(_ id: String) async throws {

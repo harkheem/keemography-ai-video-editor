@@ -266,6 +266,7 @@ export async function startGenerate(params) {
   form.append('review_pass', String(!!params.reviewPass))
   form.append('aspect', params.aspect || 'auto')
   form.append('title_text', params.titleText || '')
+  form.append('engine', params.engine || '')
   form.append('session_id', getSessionId())
 
   const res = await fetch(`${BASE}/generate`, { method: 'POST', body: form })
@@ -372,6 +373,11 @@ export async function revisePlan(jobId, items, instruction) {
     body: JSON.stringify({ session_id: getSessionId(), items: toItems(items), instruction }),
   })
   return jsonOrThrow(res, 'Revision')
+}
+
+// Which AI can edit right now: the free one on the Mac, or paid GPT.
+export async function getEngines() {
+  return jsonOrThrow(await fetch(`${BASE}/engines`), 'Checking the AI')
 }
 
 export async function suggestTitle(jobId, items, current) {

@@ -69,7 +69,10 @@ The FastAPI server also serves the built React frontend, so one container runs e
 ## Requirements
 
 - Python 3.11+, Node.js 18+, FFmpeg on `PATH`
-- `GOOGLE_API_KEY` (Gemini video analysis, draft review) and `OPENAI_API_KEY` (Whisper, embeddings, story/arc passes)
+- One of these to do the editing, picked per video on the settings screen:
+  - **My Mac (free):** [Ollama](https://ollama.com) with `ollama pull qwen3.8:27b` and `ollama pull embeddinggemma` (about 19 GB, 32 GB of memory or more)
+  - **GPT (paid):** `OPENAI_API_KEY`
+- Optional: `GOOGLE_API_KEY`. With it, the GPT option has Gemini watch the clips, and the AI review pass works
 
 ```bash
 brew install ffmpeg node   # macOS
@@ -96,11 +99,16 @@ Run the tests (ffmpeg required for the integration tests):
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `OPENAI_API_KEY` / `API_KEY` | — | Whisper, embeddings, story plan, story fit, arc pass, revisions |
+| `AI_ENGINE` | free AI if it's ready | `mac` or `gpt`: which one is picked to begin with |
+| `LOCAL_MODEL` | `qwen3.8:27b` | Ollama model for everything the free AI sees and writes |
+| `LOCAL_EMBED_MODEL` | `embeddinggemma` | Ollama model for matching clips to the story |
+| `LOCAL_WHISPER_MODEL` | `large-v3-turbo` | Speech to text on this computer, used for every video (1.6 GB, downloads on first use) |
+| `OPENAI_API_KEY` / `API_KEY` | — | The GPT option |
+| `VISION_MODEL` | `gpt-6.3-astra` | GPT model that looks at stills from each clip. `gpt-6.2-sol` is about a quarter of the price |
 | `GOOGLE_API_KEY` | — | Gemini video analysis (primary), AI review pass |
 | `GEMINI_MODEL` | `gemini-3.8-flash` | Gemini model for analysis and critique |
-| `ARC_MODEL` | `gpt-4o` | Arc pass + storyboard revisions — point at your strongest reasoning model |
-| `PLAN_MODEL` | `gpt-4o` | Story plan + story-fit scoring |
+| `ARC_MODEL` | `gpt-6.2-sol` | Arc pass, storyboard revisions, titles |
+| `PLAN_MODEL` | `gpt-6.2-sol` | Story plan + story-fit scoring |
 | `TRANSCRIBER` | `whisper` | `gemini` takes transcripts from the Gemini analysis call instead of Whisper (one fewer provider; segment-level timing only, so J-cuts are coarser) |
 | `VISION_WORKERS` | `4` | Concurrent clip analyses |
 | `ANALYSIS_CACHE_DIR` | `~/.cache/keemography` | Analysis cache, job records, feedback log |
@@ -108,7 +116,7 @@ Run the tests (ffmpeg required for the integration tests):
 | `JOBS_DIR` | `<cache>/jobs` | Persisted job records |
 | `FEEDBACK_PATH` | `<cache>/feedback.jsonl` | Preference samples |
 | `FEEDBACK_MIN_SAMPLES` | `40` | Samples needed before learned ranking kicks in |
-| `VISION_AB_COMPARE` | off | Run Gemini and GPT-4o analysis on every job and write a comparison report |
+| `VISION_AB_COMPARE` | off | Run Gemini and GPT analysis on every job and write a comparison report |
 
 ## API reference
 
@@ -141,11 +149,11 @@ Plan items are referenced as `c7` (clip 7's best window) or `c7.m1` (moment 1 of
 
 | Symptom | Fix |
 |---|---|
-| Every clip analysed by "GPT4V", never Gemini | Check `GOOGLE_API_KEY`, and that `GEMINI_MODEL` is a model your key can use. `gemini-2.5-flash` is closed to new users. |
+| "My Mac" says something isn't ready | Open Ollama, then run the command it shows. |
+| Gemini never used | Check `GOOGLE_API_KEY`, and that `GEMINI_MODEL` is a model your key can use. |
 | `insufficient_quota` / `credit_balance_exhausted` in logs | The OpenAI account has no credits. Whisper, embeddings and the arc pass fail and the edit falls back to heuristics. |
 | Analysis re-runs on regenerate | Check `ANALYSIS_CACHE` isn't `0` and the cache dir is writable. |
 | `No usable clips` | Verify files are valid video, not zero-byte, and not corrupted. |
-| Title card missing | MoviePy needs a usable font (`Arial-Bold`); the render continues without it. |
 | 4K xfade artifacts | FFmpeg ≥ 5.0; the pipeline normalizes timebase before chaining. |
 
 ## Security notes

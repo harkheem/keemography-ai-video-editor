@@ -44,6 +44,7 @@ from app_utils import (  # noqa: F401
 )
 from editor import generate_video
 from scoring import score_clips_with_story
+import local_ai
 import push
 from planner import clip_title
 from uploads import AUDIO_EXTS, UploadError, UploadStore, valid_id
@@ -285,6 +286,34 @@ def _get_env_key() -> Optional[str]:
     return os.getenv("API_KEY") or os.getenv("OPENAI_API_KEY")
 
 
+def _default_engine() -> str:
+    """The free AI when it's ready, unless AI_ENGINE says otherwise."""
+    chosen = (os.getenv("AI_ENGINE") or "").strip().lower()
+    if chosen in ("mac", "gpt"):
+        return chosen
+    return "gpt" if local_ai.problem() else "mac"
+
+
+def _pick_engine(asked: Any) -> str:
+    """The engine for a new video. Refuses "mac" when it can't run, because
+    switching to GPT by itself would spend money nobody agreed to."""
+    engine = str(asked or "").strip().lower() or _default_engine()
+    if engine not in ("mac", "gpt"):
+        raise HTTPException(400, "engine must be mac or gpt")
+    if engine == "mac" and (problem := local_ai.problem()):
+        raise HTTPException(409, problem)
+    return engine
+
+
+def _ai_key(job_id: str) -> Optional[str]:
+    """What this job's AI calls are made with."""
+    with _jobs_lock:
+        params = (_jobs.get(job_id) or {}).get("params") or {}
+    if params.get("engine") == "mac":
+        return local_ai.LOCAL_KEY
+    return _job_secrets.get(job_id) or _get_env_key()
+
+
 def _is_within_temp_dir(path: str) -> bool:
     """True if `path` resolves to somewhere inside the system temp dir.
 
@@ -369,7 +398,7 @@ def _build_ab_report(scored_gemini: List[dict], scored_gpt4o: List[dict]) -> str
                 f"{float(d.get('visual_score') or 0):.2f}"]
 
     lines = [
-        "# Vision A/B report — A: Gemini video-native  |  B: GPT-4o frames",
+        "# Vision A/B report — A: Gemini video-native  |  B: GPT stills",
         "",
         f"Clips in either edit: {len(names)}  ·  selected by A: {len(scored_gemini)}"
         f"  ·  selected by B: {len(scored_gpt4o)}",
@@ -387,7 +416,7 @@ def _build_ab_report(scored_gemini: List[dict], scored_gpt4o: List[dict]) -> str
         "**A — Gemini (used for this render):** "
         + " → ".join(os.path.basename(d.get("path", "")) for d in scored_gemini),
         "",
-        "**B — GPT-4o frames:** "
+        "**B — GPT stills:** "
         + " → ".join(os.path.basename(d.get("path", "")) for d in scored_gpt4o),
         "",
     ]
@@ -674,12 +703,13 @@ def _analyze(job_id: str, params: dict, api_key: Optional[str]) -> None:
     if not good:
         raise ValueError("No usable clips found after validation.")
 
-    gemini_tx = _use_gemini_transcripts()
+    local = local_ai.is_local(api_key)
+    gemini_tx = _use_gemini_transcripts() and not local
     if gemini_tx:
         _emit(job_id, 12, "Transcripts will come from Gemini's video analysis…")
         transcriptions = [{"path": p, "text": "", "segments": [], "words": []} for p in good]
     else:
-        _emit(job_id, 12, f"Transcribing {len(good)} clip(s) with Whisper…")
+        _emit(job_id, 12, f"Listening to {len(good)} clip(s)…")
 
         def _on_progress(done: int, total: int):
             _emit(job_id, 12 + int((done / max(1, total)) * 33), f"Transcribing… ({done}/{total} chunks)")
@@ -710,15 +740,15 @@ def _analyze(job_id: str, params: dict, api_key: Optional[str]) -> None:
         music_profile=music_profile, transcribe_with_gemini=gemini_tx,
     )
     analysis: dict = {}
-    ab = os.getenv("VISION_AB_COMPARE", "").lower() in ("1", "true", "yes")
+    ab = os.getenv("VISION_AB_COMPARE", "").lower() in ("1", "true", "yes") and not local
     if ab and not os.getenv("GOOGLE_API_KEY"):
-        logging.warning("[AB] VISION_AB_COMPARE set but GOOGLE_API_KEY missing — GPT-4o path only")
+        logging.warning("[AB] VISION_AB_COMPARE set but GOOGLE_API_KEY missing — GPT path only")
         ab = False
     if ab:
         _emit(job_id, 47, "A/B: analyzing with Gemini video-native…")
         scored = score_clips_with_story(transcriptions, storyline, progress_callback=_vision_progress,
                                         vision_mode="gemini", analysis_out=analysis, **score_kwargs)
-        _emit(job_id, 60, "A/B: analyzing with GPT-4o frames…")
+        _emit(job_id, 60, "A/B: analyzing with GPT…")
         scored_alt = score_clips_with_story(transcriptions, storyline, vision_mode="gpt4o", **score_kwargs)
         try:
             report_md = _build_ab_report(scored, scored_alt)
@@ -773,8 +803,8 @@ def _render(job_id: str) -> None:
         plan = json.loads(json.dumps(job["plan"], default=str))
         pool = job.get("pool") or []
         title = job.get("title")
-    api_key = _job_secrets.get(job_id) or _get_env_key()
-    google_key = os.getenv("GOOGLE_API_KEY")
+    api_key = _ai_key(job_id)
+    google_key = None if local_ai.is_local(api_key) else os.getenv("GOOGLE_API_KEY")
     render_kwargs = dict(
         transition_duration=float(params.get("transition_duration", 0.3)),
         tone=params.get("tone", "Cinematic"),
@@ -823,7 +853,7 @@ def _render(job_id: str) -> None:
                 except OSError:
                     pass
     elif params.get("review_pass"):
-        _emit(job_id, 68, "AI review skipped — needs GOOGLE_API_KEY")
+        _emit(job_id, 68, "AI review skipped: it needs Gemini")
 
     _emit(job_id, 85 if review else 70, "Rendering final video…")
     report: dict = {}
@@ -877,7 +907,9 @@ def _job_thread(job_id: str, phase: str) -> None:
                     params["music_start_sec"] = trim.get("suggested_start") or 0.0
                     params["music_end_sec"] = trim.get("suggested_end")
                 _set(job_id, params=params)
-            api_key = _job_secrets.get(job_id) or _get_env_key()
+            api_key = _ai_key(job_id)
+            if local_ai.is_local(api_key) and (problem := local_ai.problem()):
+                raise RuntimeError(problem)
             _analyze(job_id, params, api_key)
             _choose_title(job_id, params, api_key)
             if params.get("storyboard"):
@@ -955,6 +987,7 @@ async def start_generate(
     review_pass: bool = Form(False),           # draft → Gemini critique → revise → render
     aspect: str = Form("auto"),                # auto | 16:9 | 9:16 | 1:1 | 4:5
     title_text: str = Form(""),                # the user's own title; empty = the AI writes it
+    engine: str = Form(""),                    # mac (free) | gpt (paid); empty = whichever is set up
 ):
     """Start a generation job; return job_id immediately."""
     try:
@@ -990,6 +1023,7 @@ async def start_generate(
         "review_pass": review_pass,
         "aspect": aspect,
         "title_text": clip_title(title_text),
+        "engine": await asyncio.to_thread(_pick_engine, engine),
     }
     with _jobs_lock:
         _jobs[job_id] = _blank_job(params, session_id)
@@ -1071,6 +1105,7 @@ async def create_project(body: dict):
         "storyboard": bool(body.get("storyboard", False)),
         "review_pass": bool(body.get("review_pass", False)), "aspect": aspect,
         "title_text": clip_title(body.get("title_text")),
+        "engine": await asyncio.to_thread(_pick_engine, body.get("engine")),
     }
     job = _blank_job(params, session_id, upload_ids=clip_ids, music_upload_id=music_id)
     job.update(status="uploading", message="Waiting for your clips…")
@@ -1079,6 +1114,15 @@ async def create_project(body: dict):
     _persist(project_id)
     _start_ready_projects()
     return {"job_id": project_id}
+
+
+@app.get("/api/engines")
+async def engines():
+    """Which AI can edit right now: the free one on this Mac, or paid GPT."""
+    problem = await asyncio.to_thread(local_ai.problem)
+    return {"default": await asyncio.to_thread(_default_engine),
+            "mac": {"ready": problem is None, "problem": problem},
+            "gpt": {"ready": bool(_get_env_key())}}
 
 
 @app.get("/api/jobs")
@@ -1203,7 +1247,7 @@ async def revise(job_id: str, body: dict):
         plan, notes = await asyncio.to_thread(
             revise_plan, plan, job.get("pool") or [], instruction, params.get("storyline", ""),
             params.get("tone"), int(params.get("target_duration_sec", 45)),
-            _job_secrets.get(job_id) or _get_env_key())
+            _ai_key(job_id))
     _set(job_id, plan=plan, revision_notes=notes)
     with _jobs_lock:
         job = _jobs[job_id]
@@ -1221,7 +1265,7 @@ async def new_title(job_id: str, body: dict):
         plan = apply_client_edit(_items_from_body(body), job["plan"], job.get("pool") or [])
     except ValueError as e:
         raise HTTPException(400, str(e))
-    api_key = _job_secrets.get(job_id) or _get_env_key()
+    api_key = _ai_key(job_id)
     if not api_key:
         raise HTTPException(503, "AI titles need an OpenAI key")
     params = job.get("params") or {}

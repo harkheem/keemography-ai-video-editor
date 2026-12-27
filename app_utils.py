@@ -10,6 +10,8 @@ import tempfile
 import time
 from typing import List, Optional
 
+import local_ai
+
 
 WHISPER_MAX_MB = 24  # OpenAI Whisper API limit (24 MB for safety)
 
@@ -174,10 +176,15 @@ def transcribe_videos_with_split(
     """
     import cache
 
+    # The free speech model is used for every job once it is installed.
+    # OpenAI's whisper-1 (which it retires in February 2027) is the stand-in.
+    local = local_ai.has_whisper()
+    version = f"local:{local_ai.whisper_model()}:v1" if local else WHISPER_CACHE_VERSION
+
     results: List[dict] = []
     cached: dict = {}
     for path in video_paths:
-        hit = cache.get("whisper", cache.clip_key(path, WHISPER_CACHE_VERSION))
+        hit = cache.get("whisper", cache.clip_key(path, version))
         if isinstance(hit, dict) and "text" in hit:
             cached[path] = hit
 
@@ -206,7 +213,9 @@ def transcribe_videos_with_split(
         _tick()
 
     client = None
-    if todo:
+    if todo and local:
+        local_ai.load_whisper()
+    elif todo:
         from openai import OpenAI
         client = OpenAI(api_key=openai_api_key)
 
@@ -221,7 +230,7 @@ def transcribe_videos_with_split(
         try:
             for chunk, offset in chunk_map.get(path, []):
                 try:
-                    tx = _whisper_chunk(client, chunk)
+                    tx = local_ai.transcribe(chunk) if local else _whisper_chunk(client, chunk)
                     texts.append(_field(tx, "text", "") or "")
                     for seg in _field(tx, "segments", None) or []:
                         segments.append({
@@ -251,7 +260,7 @@ def transcribe_videos_with_split(
             print(f"⚠️ Transcription failed for {path}: {repr(e)}")
         entry = {"text": " ".join(t for t in texts if t).strip(), "segments": segments, "words": words}
         if all_ok:
-            cache.put("whisper", cache.clip_key(path, WHISPER_CACHE_VERSION), entry)
+            cache.put("whisper", cache.clip_key(path, version), entry)
         results.append({"path": path, **entry})
 
     return results

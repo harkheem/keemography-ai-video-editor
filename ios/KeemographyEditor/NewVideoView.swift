@@ -17,6 +17,7 @@ struct NewVideoView: View {
     @State private var error: String?
     @State private var photosSize: Int64?           // nil until known, or if Photos access is off
     @State private var freeSpace = Files.freeSpace
+    @State private var engines: Engines?
 
     /// Space the phone needs for everything chosen, once all the sizes are known.
     private var needed: Int64? {
@@ -35,7 +36,25 @@ struct NewVideoView: View {
             && settings.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    private var canStart: Bool { clipCount > 0 && !story.isEmpty && !needsTitle && work == nil && !tooBig }
+    private var macProblem: String? { settings.engine == "mac" ? engines?.mac.problem : nil }
+
+    @ViewBuilder private var engineNote: some View {
+        if let macProblem {
+            Text(macProblem).foregroundStyle(Theme.softRed)
+        } else if settings.engine == "gpt" {
+            Text("About \((Double(clipCount) * 0.1 + 0.1).formatted(.currency(code: "USD"))) for this video. Stills from your clips are sent to OpenAI.")
+        } else {
+            Text("Slower. Your clips are not sent to any AI company.")
+        }
+    }
+
+    private func checkEngines() async {
+        guard let found = try? await store.api?.engines() else { return }
+        engines = found
+        if settings.engine.isEmpty { settings.engine = found.default }
+    }
+
+    private var canStart: Bool { clipCount > 0 && !story.isEmpty && !needsTitle && macProblem == nil && work == nil && !tooBig }
 
     private var startTitle: String {
         switch clipCount {
@@ -79,6 +98,15 @@ struct NewVideoView: View {
                     TextField("A golden-hour photoshoot, raw and emotional", text: $settings.story, axis: .vertical)
                         .lineLimit(3...6)
                 } header: { Text("Story") } footer: { Text("The editor uses this to pick and order your clips.") }
+                    .listRowBackground(Theme.card)
+
+                Section {
+                    Picker("Which AI edits this video", selection: $settings.engine) {
+                        Text("My Mac (free)").tag("mac")
+                        Text("GPT (paid)").tag("gpt")
+                    }
+                    .pickerStyle(.segmented)
+                } header: { Text("Which AI edits this video?") } footer: { engineNote }
                     .listRowBackground(Theme.card)
 
                 Section("Style") {
@@ -215,6 +243,7 @@ struct NewVideoView: View {
             }
         }
         .interactiveDismissDisabled(work != nil)
+        .task(id: settings.engine) { await checkEngines() }
         .task(id: picked) {
             photosSize = nil
             freeSpace = Files.freeSpace

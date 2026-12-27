@@ -49,7 +49,7 @@ def test_moment_refs_slots_and_scaled_token_budget():
     assert extras["item_weights"][(2, 1)] == 1.8
     assert transitions == {1: "cut"}
     kwargs = client.chat.completions.create.call_args.kwargs
-    assert kwargs["max_tokens"] >= 500 + 70 * 7
+    assert kwargs["max_completion_tokens"] >= 500 + 70 * 7
     payload = json.loads(kwargs["messages"][1]["content"])
     assert payload["music"]["drops_sec"] == [8.0]
     assert any("MUSIC" in r for r in payload["rules"])

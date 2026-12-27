@@ -28,6 +28,7 @@ struct VideoSettings: Codable, Hashable {
     var openingTitle = true
     var aiTitle = true
     var title = ""
+    var engine = ""       // mac | gpt; empty until the Mac says which it suggests
     var aiReview = false
     var useMobileData = false
 
@@ -73,6 +74,13 @@ struct ServerJob: Decodable {
     let error: String?
     let title: String
     let created_at: Double?
+}
+
+/// Which AI can edit right now: the free one on the Mac, or paid GPT.
+struct Engines: Decodable {
+    struct Mac: Decodable { let ready: Bool; let problem: String? }
+    let `default`: String
+    let mac: Mac
 }
 
 struct AppError: LocalizedError {

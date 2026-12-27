@@ -8,6 +8,8 @@ import math
 import numpy as np
 import concurrent.futures
 
+import local_ai
+
 def _get_api_key(explicit_key: Optional[str] = None) -> Optional[str]:
     if explicit_key:
         return explicit_key
@@ -20,22 +22,13 @@ def _cosine_sim(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.dot(a, b) / denom)
 
 def _embed_texts(texts: Sequence[str], api_key: Optional[str]) -> np.ndarray:
+    clean_texts = [str(t or "").strip() or " " for t in texts]
+    if local_ai.is_local(api_key):
+        return np.array(local_ai.embed(clean_texts), dtype=np.float32)
     from openai import OpenAI  # lightweight
     client = OpenAI(api_key=api_key)
-    clean_texts = []
-    for text in texts:
-        if text is None:
-            clean_texts.append(" ")
-            continue
-        cleaned = str(text).strip()
-        clean_texts.append(cleaned if cleaned else " ")
-    resp = client.embeddings.create(
-        model="text-embedding-3-small",
-        input=clean_texts,
-    )
-    # shape: (n, 1536)
-    vecs = [np.array(d.embedding, dtype=np.float32) for d in resp.data]
-    return np.vstack(vecs)
+    resp = client.embeddings.create(model="text-embedding-3-small", input=clean_texts)
+    return np.vstack([np.array(d.embedding, dtype=np.float32) for d in resp.data])
 
 def _safe_embed_texts(texts: Sequence[str], api_key: Optional[str]) -> Optional[np.ndarray]:
     try:
@@ -45,144 +38,28 @@ def _safe_embed_texts(texts: Sequence[str], api_key: Optional[str]) -> Optional[
         return None
 
 # ---------------------------------------------------------------------------
-# Visual analysis helpers (GPT-4o vision)
+# Visual analysis helpers
 # ---------------------------------------------------------------------------
 
-def _sample_frames_ffmpeg(
-    video_path: str, max_frames: int = 6
-) -> List[Tuple[str, float]]:
-    """
-    Smart frame sampling in three layers, now returning (base64, timestamp_sec)
-    tuples so callers can tell GPT-4o *when* each frame occurs in the clip.
-
-    1. Scene-change keyframes + showinfo timestamps — ffmpeg marks frames where
-       the image changes dramatically and stderr gives their exact pts_time.
-    2. Thumbnail frame — sharpest / most detail-rich frame (at ~midpoint ts).
-    3. Evenly-spaced fallback with exact known timestamps.
-
-    Returns up to max_frames (b64, timestamp_sec) tuples.
-    """
-    import subprocess
-    import tempfile
-    import glob
+def _sample_frames(video_path: str, duration: float) -> List[Tuple[str, float]]:
+    """[(base64 JPEG, seconds)] stills spread evenly over the clip: one about
+    every 1.5 s, at least 6 and at most 12, 768 px on the long side."""
     import base64
-
-    if not video_path or not os.path.exists(video_path):
+    import subprocess
+    if not video_path or duration < 0.5:
         return []
-
-    # ── probe duration ────────────────────────────────────────────────────
-    try:
-        probe = subprocess.run(
-            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
-             "-of", "default=noprint_wrappers=1:nokey=1", video_path],
-            capture_output=True, text=True, check=True,
-        )
-        duration = float((probe.stdout or "0").strip() or "0")
-    except Exception:
-        return []
-    if duration < 0.5:
-        return []
-
-    frames_with_ts: List[Tuple[str, float]] = []
-    tmpdir = tempfile.mkdtemp()
-
-    # ── layer 1: scene-change keyframes with timestamps via showinfo ──────
-    # showinfo writes pts_time to stderr; parse it to recover exact timestamps.
-    try:
-        proc = subprocess.run(
-            [
-                "ffmpeg", "-y", "-i", video_path,
-                "-vf", "select='gt(scene,0.30)',showinfo,scale=320:-1",
-                "-vsync", "0", "-q:v", "4",
-                "-frames:v", str(max_frames),
-                os.path.join(tmpdir, "scene_%04d.jpg"),
-            ],
-            capture_output=True, text=True,
-        )
-        # Parse pts_time values from showinfo stderr lines.
-        # Example line: [Parsed_showinfo_1 @ ...] n:   0 pts: ... pts_time:1.2833
-        scene_ts: List[float] = [
-            float(m.group(1))
-            for m in re.finditer(r"pts_time:(\d+\.?\d*)", proc.stderr or "")
-        ]
-        scene_files = sorted(glob.glob(os.path.join(tmpdir, "scene_*.jpg")))
-        for idx, fpath in enumerate(scene_files):
-            try:
-                if os.path.getsize(fpath) > 200:
-                    with open(fpath, "rb") as f:
-                        b64 = base64.b64encode(f.read()).decode("utf-8")
-                    # Use parsed timestamp if available, else linear estimate
-                    ts = scene_ts[idx] if idx < len(scene_ts) else duration * (idx + 0.5) / max(1, len(scene_files))
-                    frames_with_ts.append((b64, round(ts, 3)))
-            except Exception:
-                pass
-            finally:
-                try:
-                    os.remove(fpath)
-                except Exception:
-                    pass
-    except Exception:
-        pass
-
-    # ── layer 2: thumbnail (sharpest frame, approx middle of clip) ────────
-    try:
-        thumb_path = os.path.join(tmpdir, "thumb.jpg")
-        subprocess.run(
-            [
-                "ffmpeg", "-y", "-i", video_path,
-                "-vf", "thumbnail=n=30,scale=320:-1",
-                "-frames:v", "1", "-q:v", "3",
-                thumb_path,
-            ],
-            capture_output=True, check=True,
-        )
-        if os.path.exists(thumb_path) and os.path.getsize(thumb_path) > 200:
-            with open(thumb_path, "rb") as f:
-                thumb_b64 = base64.b64encode(f.read()).decode("utf-8")
-            thumb_ts = round(duration * 0.5, 3)
-            existing_b64 = {fw[0] for fw in frames_with_ts}
-            if thumb_b64 not in existing_b64:
-                frames_with_ts.insert(0, (thumb_b64, thumb_ts))
-        try:
-            os.remove(thumb_path)
-        except Exception:
-            pass
-    except Exception:
-        pass
-
-    # ── layer 3: evenly-spaced fallback (exact timestamps) ───────────────
-    if len(frames_with_ts) < 2:
-        frames_with_ts = []
-        n_even = min(max_frames, 5)
-        for i in range(n_even):
-            t = duration * (i + 0.5) / n_even
-            tmp_f = os.path.join(tmpdir, f"even_{i:04d}.jpg")
-            try:
-                subprocess.run(
-                    ["ffmpeg", "-y", "-ss", f"{t:.3f}", "-i", video_path,
-                     "-vframes", "1", "-q:v", "5", "-vf", "scale=320:-1", tmp_f],
-                    capture_output=True, check=True,
-                )
-                if os.path.exists(tmp_f) and os.path.getsize(tmp_f) > 100:
-                    with open(tmp_f, "rb") as f:
-                        frames_with_ts.append((base64.b64encode(f.read()).decode("utf-8"), round(t, 3)))
-            except Exception:
-                pass
-            finally:
-                try:
-                    os.remove(tmp_f)
-                except Exception:
-                    pass
-
-    # cleanup tmpdir
-    try:
-        os.rmdir(tmpdir)
-    except Exception:
-        pass
-
-    # Sort by timestamp so GPT-4o sees frames in temporal order.
-    frames_with_ts.sort(key=lambda x: x[1])
-    return frames_with_ts[:max_frames]
+    n = max(6, min(12, math.ceil(duration / 1.5)))
+    frames: List[Tuple[str, float]] = []
+    for i in range(n):
+        t = duration * (i + 0.5) / n
+        res = subprocess.run(
+            ["ffmpeg", "-loglevel", "error", "-ss", f"{t:.3f}", "-i", video_path, "-frames:v", "1",
+             "-vf", "scale=768:768:force_original_aspect_ratio=decrease:force_divisible_by=2",
+             "-q:v", "4", "-f", "image2pipe", "-c:v", "mjpeg", "-"],
+            capture_output=True)
+        if res.returncode == 0 and len(res.stdout) > 200:
+            frames.append((base64.b64encode(res.stdout).decode("ascii"), round(t, 3)))
+    return frames
 
 
 _VISUAL_DEFAULT: Dict = {
@@ -608,30 +485,25 @@ def _describe_clip_visually(
     audio_profile: Optional[Dict] = None,
     sensory: Optional[Dict] = None,
 ) -> Optional[Dict]:
-    """FALLBACK path: GPT-4o on timestamped stills (no motion/audio awareness;
-    timestamps are estimates between frames). None on failure."""
+    """GPT or the free AI on timestamped stills (no motion or audio; moments are
+    estimates between frames). Raises on failure."""
     if not frames_with_ts or not api_key:
         return None
-    try:
-        from llm import chat_json
-        audio_hint, sensory_hint = _hints(audio_profile, sensory)
-        frame_index = ", ".join(f"frame_{i+1} @ {ts:.2f}s" for i, (_, ts) in enumerate(frames_with_ts[:8]))
-        text = (_vision_instructions(clip_duration, sensory_hint, audio_hint, False, frames_only=True)
-                + f"\nFrame index: {frame_index}\nJSON keys: "
-                + ", ".join(_vision_schema(False)["required"]))
-        content: List[Dict] = [{"type": "text", "text": text}]
-        for b64, _ in frames_with_ts[:8]:
-            content.append({"type": "image_url",
-                            "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "low"}})
-        parsed = chat_json(
-            [{"role": "system", "content": "You are a professional cinematographer. Output strict JSON only."},
-             {"role": "user", "content": content}],
-            api_key=api_key, purpose="vision", max_tokens=900, model="gpt-4o",
-        )
-        return _parse_vision_result(parsed, clip_duration)
-    except Exception as e:
-        print(f"⚠️ [GPT4V] Analysis failed: {e!r}")
-        return None
+    from llm import chat_json
+    audio_hint, sensory_hint = _hints(audio_profile, sensory)
+    schema = _vision_schema(False)
+    frame_index = ", ".join(f"frame_{i+1} @ {ts:.2f}s" for i, (_, ts) in enumerate(frames_with_ts))
+    text = (_vision_instructions(clip_duration, sensory_hint, audio_hint, False, frames_only=True)
+            + f"\nFrame index: {frame_index}\nJSON keys: " + ", ".join(schema["required"]))
+    content: List[Dict] = [{"type": "text", "text": text}]
+    for b64, _ in frames_with_ts:
+        content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
+    parsed = chat_json(
+        [{"role": "system", "content": "You are a professional cinematographer. Output strict JSON only."},
+         {"role": "user", "content": content}],
+        api_key=api_key, purpose="vision", max_tokens=900, schema=schema,
+    )
+    return _parse_vision_result(parsed, clip_duration)
 
 
 def _probe_duration_ffprobe(path: str) -> float:
@@ -683,7 +555,7 @@ def _score_clips_visually(
     api_key: Optional[str],
     max_workers: Optional[int] = None,
     progress_callback: Optional[callable] = None,  # (done, total, clip_name)
-    vision_mode: str = "auto",   # "auto" | "gemini" | "gpt4o" (A/B uses forced modes)
+    vision_mode: str = "auto",   # "auto" | "gemini" | "gpt4o" (GPT) (A/B uses forced modes)
     with_speech: bool = False,   # ask Gemini for timestamped speech (TRANSCRIBER=gemini)
 ) -> Tuple[Dict[str, Dict], int]:
     """Analyse every clip (sensory probes + vision), concurrently, with cache.
@@ -693,8 +565,13 @@ def _score_clips_visually(
     """
     import cache
     from gemini_client import gemini_model
+    from llm import model_for
 
-    google_api_key = os.getenv("GOOGLE_API_KEY")
+    # The free AI never sends a clip anywhere, whatever keys are set.
+    local = local_ai.is_local(api_key)
+    google_api_key = None if local else os.getenv("GOOGLE_API_KEY")
+    stills_model = local_ai.chat_model() if local else model_for("vision")
+    errors: List[str] = []
 
     def _analyse(t: Dict) -> Tuple[str, Dict, bool]:
         path = t.get("path", "")
@@ -716,12 +593,15 @@ def _score_clips_visually(
                 if result:
                     cache.put("vision", key, result)
         if result is None and (vision_mode != "gemini" or not google_api_key):
-            key = cache.clip_key(path, "gpt4o", VISION_PROMPT_VERSION)
+            key = cache.clip_key(path, "stills", stills_model, VISION_PROMPT_VERSION)
             result = cache.get("vision", key)
             if not isinstance(result, dict):
-                frames = _sample_frames_ffmpeg(path, max_frames=8 if clip_dur > 15 else 6)
-                result = _describe_clip_visually(frames, clip_dur, api_key or "",
-                                                 sensory.get("audio_profile"), hints)
+                try:
+                    result = _describe_clip_visually(_sample_frames(path, clip_dur), clip_dur, api_key or "",
+                                                     sensory.get("audio_profile"), hints)
+                except Exception as e:
+                    print(f"⚠️ [VISION] {stills_model} failed on {os.path.basename(path)}: {e!r}")
+                    errors.append(str(e))
                 if result:
                     cache.put("vision", key, result)
 
@@ -738,7 +618,7 @@ def _score_clips_visually(
     total = len(transcriptions)
     done = 0
     failed = 0
-    workers = max_workers or _vision_workers()
+    workers = 1 if local else (max_workers or _vision_workers())
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
         futures = {ex.submit(_analyse, t): t for t in transcriptions}
         for fut in concurrent.futures.as_completed(futures):
@@ -759,6 +639,9 @@ def _score_clips_visually(
                     progress_callback(done, total, os.path.basename(path) if path else f"clip {done}")
                 except Exception:
                     pass
+    if errors and failed == total:
+        # Editing on without having seen a single clip would be a random cut.
+        raise RuntimeError(f"The AI couldn't look at any of your clips. {errors[0][:300]}")
     return results, failed
 
 
@@ -1089,7 +972,7 @@ def _mmr_select(
         remaining.remove(best_i)
     return chosen
 
-# Desired emotional arc per tone — used in the editorial rerank prompt so GPT-4o
+# Desired emotional arc per tone — used in the editorial rerank prompt so the AI
 # reasons about sequence shape, not just semantic similarity.
 _ARC_DESCRIPTIONS: Dict[str, str] = {
     "energetic":   "start high-energy → build excitement → dramatic peak → strong close",
@@ -1578,7 +1461,7 @@ def score_clips_with_story(
     target_duration_sec: Optional[int] = None,
     openai_api_key: Optional[str] = None,
     progress_callback: Optional[callable] = None,  # (done, total, clip_name)
-    vision_mode: str = "auto",  # "auto" | "gemini" | "gpt4o" — forced by A/B compare
+    vision_mode: str = "auto",  # "auto" | "gemini" | "gpt4o" (GPT) — forced by A/B compare
     music_profile: Optional[Dict] = None,      # music.music_structure(...) of the soundtrack
     analysis_out: Optional[Dict] = None,       # filled with pool/title/beats for the storyboard
     transcribe_with_gemini: bool = False,      # take transcripts from the Gemini analysis

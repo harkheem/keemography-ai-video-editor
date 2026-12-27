@@ -9,6 +9,7 @@ import {
   downloadUrl,
   getPlan,
   suggestTitle,
+  getEngines,
   thumbUrl,
   revisePlan,
   renderPlan,
@@ -1205,6 +1206,44 @@ function Filmstrip({ jobId, items }) {
   )
 }
 
+// Rough price of a video edited by GPT: about 10 cents a clip, plus the ordering.
+const gptPrice = (clips) => `about $${(clips * 0.1 + 0.1).toFixed(2)}`
+
+// Who edits: the free AI on the Mac, or paid GPT.
+function EnginePicker({ engines, value, onChange, clipCount }) {
+  const mac = value === 'mac'
+  return (
+    <div>
+      <div role="group" aria-label="Which AI edits this video"
+        className="grid grid-cols-2 gap-1 p-1 rounded-2xl bg-ink-900 border border-white/[0.06]">
+        {[['mac', 'My Mac', 'Free'], ['gpt', 'GPT', gptPrice(clipCount)]].map(([id, name, price]) => (
+          <button
+            key={id}
+            onClick={() => onChange(id)}
+            aria-pressed={value === id}
+            className={
+              'min-h-[52px] rounded-xl text-[0.88rem] font-medium ' +
+              (value === id ? 'bg-ink-600 text-fg shadow-card' : 'text-fg-subtle hover:text-fg')
+            }
+          >
+            {name}
+            <span className="block num text-[0.72rem] font-normal opacity-75">{price}</span>
+          </button>
+        ))}
+      </div>
+      {mac && engines && !engines.mac.ready ? (
+        <p className="text-[0.78rem] text-amber-300 mt-2 leading-snug">{engines.mac.problem}</p>
+      ) : (
+        <p className="text-[0.75rem] text-fg-subtle mt-2 leading-snug">
+          {mac
+            ? 'Slower. Your clips are not sent to any AI company.'
+            : 'Stills from your clips are sent to OpenAI. Clips it has already seen cost nothing.'}
+        </p>
+      )}
+    </div>
+  )
+}
+
 const TITLE_MAX = 60
 
 // The opening title: type over it, or have the AI suggest another.
@@ -1624,6 +1663,7 @@ const DEFAULT_SETTINGS = {
   showOpeningCard: true,
   aiTitle: true,
   titleText: '',
+  engine: '', // mac | gpt; empty = whichever the server suggests
   aspect: 'auto',
 }
 
@@ -1642,6 +1682,7 @@ export default function App() {
   const [showKeywords, setShowKeywords] = useState(false)
   const [apiKeyInput, setApiKeyInput] = useState('')
   const [showApiKey, setShowApiKey] = useState(false)
+  const [engines, setEngines] = useState(null)
 
   // ── Job state ───────────────────────────────────────────────────────────
   const [jobId, setJobId] = useState(null)
@@ -1795,6 +1836,7 @@ export default function App() {
         transitionDuration: settings.transitionDuration,
         mixOriginalAudio: settings.mixOriginalAudio,
         showOpeningCard: settings.showOpeningCard,
+        engine,
         titleText: settings.showOpeningCard && !settings.aiTitle ? settings.titleText : '',
         aspect: settings.aspect,
         musicPath: musicInfo?.path || null,
@@ -1863,6 +1905,11 @@ export default function App() {
     setStep(1)
   }
 
+  // Check again on every step, so opening Ollama or finishing a download shows up.
+  useEffect(() => { getEngines().then(setEngines).catch(() => {}) }, [step])
+  const engine = settings.engine || engines?.default || ''
+  const macNotReady = engine === 'mac' && engines && !engines.mac.ready
+
   const isRunning = jobStatus === 'running'
   const needsTitle = settings.showOpeningCard && !settings.aiTitle && !settings.titleText.trim()
   const showGenerate = step === 3 && !isRunning && clips.length > 0 && jobStatus !== 'done' && jobStatus !== 'planned'
@@ -1923,6 +1970,16 @@ export default function App() {
                 placeholder="e.g. A behind-the-scenes look at a golden-hour photoshoot. Raw, emotional, cinematic."
                 rows={4}
               />
+            </Panel>
+
+            {/* Which AI */}
+            <Panel>
+              <SectionHead title="Which AI edits this video?" />
+              <EnginePicker engines={engines} value={engine} clipCount={clips.length}
+                onChange={(id) => {
+                  setSettings((s) => ({ ...s, engine: id }))
+                  getEngines().then(setEngines).catch(() => {})
+                }} />
             </Panel>
 
             {/* Settings */}
@@ -2024,7 +2081,7 @@ export default function App() {
                   primary
                   size="lg"
                   onClick={() => setStep(3)}
-                  disabled={storyline.trim().length === 0 || needsTitle}
+                  disabled={storyline.trim().length === 0 || needsTitle || macNotReady}
                   className="flex-1"
                 >
                   Review and generate
@@ -2047,6 +2104,8 @@ export default function App() {
                   <Stat label="Tone" value={settings.tone} />
                   <Stat label="Length" value={`${settings.targetDuration}s`} />
                   <Stat label="Shape" value={aspectLabel} />
+                  <Stat label="AI" value={engine === 'mac' ? 'My Mac' : 'GPT'} />
+                  <Stat label="AI cost" value={engine === 'mac' ? 'Free' : gptPrice(clips.length)} />
                 </div>
                 <p className="text-[0.85rem] text-fg-muted mt-3 italic leading-snug line-clamp-3">
                   “{storyline.slice(0, 160)}{storyline.length > 160 ? '…' : ''}”
