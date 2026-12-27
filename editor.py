@@ -27,6 +27,7 @@ from typing import Dict, List, Optional, Tuple, Union
 import numpy as np
 
 import allocation
+import moviepy_compat
 import speech as speech_mod
 from music import (  # noqa: F401  (re-exported for backwards compatibility)
     analyze_music,
@@ -313,6 +314,7 @@ def generate_video(
         concatenate_audioclips,
         concatenate_videoclips,
     )
+    moviepy_compat.apply()
 
     temp_files: list = []
     tone_key = (tone or "cinematic").strip().lower()

@@ -59,14 +59,16 @@ def _create_proxy(src_path: str, height: int = 1080) -> Optional[str]:
             return False
 
     scale_filter = f"scale=-2:{height}:flags=lanczos"
+    # Picture and sound only: cameras add timecode and other data tracks.
+    tracks = ["-map", "0:v:0", "-map", "0:a:0?", "-dn", "-write_tmcd", "0"]
 
     if _try(["ffmpeg", "-y", "-hwaccel", "videotoolbox", "-i", src_path,
-             "-vf", scale_filter, "-c:v", "h264_videotoolbox", "-b:v", "8M",
+             *tracks, "-vf", scale_filter, "-c:v", "h264_videotoolbox", "-b:v", "8M",
              "-c:a", "aac", "-b:a", "192k", proxy_path]):
         return proxy_path
 
     if _try(["ffmpeg", "-y", "-i", src_path,
-             "-vf", scale_filter, "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
+             *tracks, "-vf", scale_filter, "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
              "-c:a", "aac", "-b:a", "192k", proxy_path]):
         return proxy_path
 
