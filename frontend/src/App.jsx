@@ -8,6 +8,7 @@ import {
   streamEvents,
   downloadUrl,
   getPlan,
+  suggestTitle,
   thumbUrl,
   revisePlan,
   renderPlan,
@@ -240,7 +241,7 @@ const fieldCls =
   'w-full bg-ink-900 border border-white/[0.08] rounded-2xl px-3.5 py-3 text-base text-fg ' +
   'placeholder-fg-faint focus:outline-none focus:border-brand/70 focus:ring-4 focus:ring-brand/15'
 
-function Input({ value, onChange, placeholder, type = 'text', className = '' }) {
+function Input({ value, onChange, placeholder, type = 'text', className = '', ...rest }) {
   return (
     <input
       type={type}
@@ -248,6 +249,7 @@ function Input({ value, onChange, placeholder, type = 'text', className = '' }) 
       onChange={onChange}
       placeholder={placeholder}
       className={fieldCls + ' ' + className}
+      {...rest}
     />
   )
 }
@@ -858,6 +860,38 @@ function SettingsPanel({ settings, onChange }) {
           onChange={set('showOpeningCard')}
         />
       </div>
+
+      {settings.showOpeningCard && (
+        <div>
+          <p id="title-question" className="text-[0.92rem] text-fg mb-2.5 leading-snug">
+            Do you want AI to come up with a title for this video?
+          </p>
+          <div role="group" aria-labelledby="title-question"
+            className="grid grid-cols-2 gap-1 p-1 rounded-2xl bg-ink-900 border border-white/[0.06]">
+            {[[true, 'Yes'], [false, "No, I'll write it"]].map(([value, label]) => (
+              <button
+                key={label}
+                onClick={() => set('aiTitle')(value)}
+                aria-pressed={settings.aiTitle === value}
+                className={
+                  'min-h-[40px] rounded-xl text-[0.82rem] font-medium ' +
+                  (settings.aiTitle === value ? 'bg-ink-600 text-fg shadow-card' : 'text-fg-subtle hover:text-fg')
+                }
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          {settings.aiTitle ? (
+            <p className="text-[0.75rem] text-fg-subtle mt-2 leading-snug">
+              Based on your story and what's in your clips. You can edit it or get a new one later.
+            </p>
+          ) : (
+            <Input value={settings.titleText} onChange={(e) => set('titleText')(e.target.value)}
+              placeholder="Your title" aria-label="Your title" maxLength={TITLE_MAX} className="mt-2.5" />
+          )}
+        </div>
+      )}
     </div>
   )
 }
@@ -1171,6 +1205,67 @@ function Filmstrip({ jobId, items }) {
   )
 }
 
+const TITLE_MAX = 60
+
+// The opening title: type over it, or have the AI suggest another.
+function TitleField({ jobId, items, title, setTitle, disabled }) {
+  const [thinking, setThinking] = useState(false)
+  const [err, setErr] = useState('')
+  const suggest = async () => {
+    setErr('')
+    setThinking(true)
+    try {
+      setTitle(await suggestTitle(jobId, items, title))
+    } catch (e) {
+      setErr(e.message)
+    } finally {
+      setThinking(false)
+    }
+  }
+  return (
+    <div>
+      <p className="text-[0.85rem] text-fg-muted mb-2">Opening title</p>
+      <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Opening title"
+        aria-label="Opening title" maxLength={TITLE_MAX} disabled={thinking || disabled} />
+      <Btn size="sm" icon="refresh" onClick={suggest} disabled={thinking || disabled || !items.length}
+        className="mt-2">
+        {thinking ? 'Thinking of one…' : 'New AI title'}
+      </Btn>
+      {err && <ErrorBox message={err} className="mt-2" />}
+    </div>
+  )
+}
+
+// Change the title of a finished video. The cut stays the same.
+function RetitlePanel({ jobId, onRender }) {
+  const [plan, setPlan] = useState(null)
+  const [title, setTitle] = useState('')
+  useEffect(() => {
+    let live = true
+    getPlan(jobId)
+      .then((p) => { if (live) { setPlan(p); setTitle(p.title || '') } })
+      .catch(() => {})
+    return () => { live = false }
+  }, [jobId])
+  if (!plan || !plan.show_opening_card) return null
+  const changed = title.trim() && title.trim() !== (plan.title || '')
+  return (
+    <Panel>
+      <TitleField jobId={jobId} items={plan.plan} title={title} setTitle={setTitle} />
+      {changed && (
+        <>
+          <Btn primary icon="film" onClick={() => onRender(plan.plan, title, false)} className="w-full mt-3">
+            Remake with this title
+          </Btn>
+          <p className="text-[0.75rem] text-fg-subtle mt-2 leading-snug text-center">
+            Same cut, new title. This makes the video again and replaces this one.
+          </p>
+        </>
+      )}
+    </Panel>
+  )
+}
+
 function Storyboard({ jobId, data, busy, onRender, reviewPass, setReviewPass }) {
   const [items, setItems] = useState(data.plan || [])
   const [pool, setPool] = useState(data.pool || [])
@@ -1248,10 +1343,11 @@ function Storyboard({ jobId, data, busy, onRender, reviewPass, setReviewPass }) 
 
         {items.length > 0 && <Filmstrip jobId={jobId} items={items} />}
 
-        <div className="mt-4">
-          <p className="text-[0.85rem] text-fg-muted mb-2">Title card</p>
-          <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Opening title" />
-        </div>
+        {data.show_opening_card && (
+          <div className="mt-4">
+            <TitleField jobId={jobId} items={items} title={title} setTitle={setTitle} disabled={busy || revising} />
+          </div>
+        )}
       </Panel>
 
       <div className="space-y-2 mb-3">
@@ -1325,7 +1421,7 @@ function Storyboard({ jobId, data, busy, onRender, reviewPass, setReviewPass }) 
       </Panel>
 
       <ActionBar>
-        <Btn primary size="lg" icon="film" onClick={() => onRender(items, title)} disabled={busy || revising || !items.length}
+        <Btn primary size="lg" icon="film" onClick={() => onRender(items, title, reviewPass)} disabled={busy || revising || !items.length}
           className="w-full">
           Render this cut
         </Btn>
@@ -1526,6 +1622,8 @@ const DEFAULT_SETTINGS = {
   transitionDuration: 0.3,
   mixOriginalAudio: false,
   showOpeningCard: true,
+  aiTitle: true,
+  titleText: '',
   aspect: 'auto',
 }
 
@@ -1697,6 +1795,7 @@ export default function App() {
         transitionDuration: settings.transitionDuration,
         mixOriginalAudio: settings.mixOriginalAudio,
         showOpeningCard: settings.showOpeningCard,
+        titleText: settings.showOpeningCard && !settings.aiTitle ? settings.titleText : '',
         aspect: settings.aspect,
         musicPath: musicInfo?.path || null,
         musicStartSec: musicTrim.start,
@@ -1715,7 +1814,7 @@ export default function App() {
   }
 
   // ── Render the (edited) storyboard ──────────────────────────────────────
-  const handleRender = async (items, title) => {
+  const handleRender = async (items, title, withReview = reviewPass) => {
     setError('')
     setClipAnalysis([])
     setReview(null)
@@ -1725,7 +1824,7 @@ export default function App() {
     setStartTime(Date.now())
     window.scrollTo({ top: 0, behavior: 'smooth' })
     try {
-      await renderPlan(jobId, items, { title, reviewPass })
+      await renderPlan(jobId, items, { title, reviewPass: withReview })
       followJob(jobId)
     } catch (e) {
       fail(e.message)
@@ -1760,10 +1859,12 @@ export default function App() {
     resetJob()
     setClips([])
     setStoryline('')
+    setSettings((s) => ({ ...s, titleText: '' }))
     setStep(1)
   }
 
   const isRunning = jobStatus === 'running'
+  const needsTitle = settings.showOpeningCard && !settings.aiTitle && !settings.titleText.trim()
   const showGenerate = step === 3 && !isRunning && clips.length > 0 && jobStatus !== 'done' && jobStatus !== 'planned'
   const aspectLabel = ASPECTS.find((a) => a.value === settings.aspect)?.label || settings.aspect
 
@@ -1910,6 +2011,11 @@ export default function App() {
                   Add a story description to continue
                 </p>
               )}
+              {storyline.trim().length > 0 && needsTitle && (
+                <p className="text-[0.75rem] text-fg-subtle text-center mb-2">
+                  Type a title, or let AI write it
+                </p>
+              )}
               <div className="flex gap-2">
                 <Btn size="lg" icon="left" onClick={() => setStep(1)} className="px-4" title="Back">
                   <span className="sr-only">Back</span>
@@ -1918,7 +2024,7 @@ export default function App() {
                   primary
                   size="lg"
                   onClick={() => setStep(3)}
-                  disabled={storyline.trim().length === 0}
+                  disabled={storyline.trim().length === 0 || needsTitle}
                   className="flex-1"
                 >
                   Review and generate
@@ -2029,6 +2135,7 @@ export default function App() {
               <>
                 <ResultPanel jobId={jobId} />
                 <RateResult jobId={jobId} />
+                <RetitlePanel jobId={jobId} onRender={handleRender} />
                 <ReviewSummary review={review} />
                 <div className="grid grid-cols-2 gap-2 mb-3">
                   <Btn icon="film" onClick={backToStoryboard} className="col-span-2">

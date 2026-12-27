@@ -45,6 +45,7 @@ from app_utils import (  # noqa: F401
 from editor import generate_video
 from scoring import score_clips_with_story
 import push
+from planner import clip_title
 from uploads import AUDIO_EXTS, UploadError, UploadStore, valid_id
 
 # ── Load env ─────────────────────────────────────────────────────────────────
@@ -744,6 +745,23 @@ def _analyze(job_id: str, params: dict, api_key: Optional[str]) -> None:
          title=analysis.get("title"), beats=analysis.get("beats"), music_profile=music_profile)
 
 
+def _choose_title(job_id: str, params: dict, api_key: Optional[str]) -> None:
+    """The user's own title if they wrote one, otherwise one the AI bases on
+    their prompt and the clips it picked."""
+    from planner import suggest_title
+    if not params.get("show_opening_card", True):
+        return
+    if params.get("title_text"):
+        _set(job_id, title=params["title_text"])
+        return
+    _emit(job_id, 66, "Coming up with a title…")
+    with _jobs_lock:
+        plan = list(_jobs[job_id].get("plan") or [])
+    title = suggest_title(plan, params.get("storyline", ""), params.get("tone"), api_key)
+    if title:
+        _set(job_id, title=title, title_ideas=[title])
+
+
 def _render(job_id: str) -> None:
     """Phase 2: optional AI review loop, then the final render."""
     from planner import (critique_draft, critique_to_instruction, needs_revision,
@@ -859,7 +877,9 @@ def _job_thread(job_id: str, phase: str) -> None:
                     params["music_start_sec"] = trim.get("suggested_start") or 0.0
                     params["music_end_sec"] = trim.get("suggested_end")
                 _set(job_id, params=params)
-            _analyze(job_id, params, _job_secrets.get(job_id) or _get_env_key())
+            api_key = _job_secrets.get(job_id) or _get_env_key()
+            _analyze(job_id, params, api_key)
+            _choose_title(job_id, params, api_key)
             if params.get("storyboard"):
                 _emit(job_id, 67, "Storyboard ready — review it before rendering")
                 _set(job_id, status="planned", ended_at=time.time())
@@ -934,6 +954,7 @@ async def start_generate(
     storyboard: bool = Form(False),            # pause for review before rendering
     review_pass: bool = Form(False),           # draft → Gemini critique → revise → render
     aspect: str = Form("auto"),                # auto | 16:9 | 9:16 | 1:1 | 4:5
+    title_text: str = Form(""),                # the user's own title; empty = the AI writes it
 ):
     """Start a generation job; return job_id immediately."""
     try:
@@ -968,6 +989,7 @@ async def start_generate(
         "storyboard": storyboard,
         "review_pass": review_pass,
         "aspect": aspect,
+        "title_text": clip_title(title_text),
     }
     with _jobs_lock:
         _jobs[job_id] = _blank_job(params, session_id)
@@ -1048,6 +1070,7 @@ async def create_project(body: dict):
         "priority_keywords": [], "exclude_keywords": [],
         "storyboard": bool(body.get("storyboard", False)),
         "review_pass": bool(body.get("review_pass", False)), "aspect": aspect,
+        "title_text": clip_title(body.get("title_text")),
     }
     job = _blank_job(params, session_id, upload_ids=clip_ids, music_upload_id=music_id)
     job.update(status="uploading", message="Waiting for your clips…")
@@ -1106,6 +1129,7 @@ def _plan_payload(job: dict) -> dict:
     return {
         "status": job.get("status"),
         "title": job.get("title"),
+        "show_opening_card": bool((job.get("params") or {}).get("show_opening_card", True)),
         "plan": [client_view(e, tone) for e in plan],
         "pool": [client_view(p, tone, include_moments=True) for p in unused_pool(plan, pool)],
         "target_duration_sec": (job.get("params") or {}).get("target_duration_sec"),
@@ -1186,6 +1210,33 @@ async def revise(job_id: str, body: dict):
     return _plan_payload(job)
 
 
+@app.post("/api/title/{job_id}")
+async def new_title(job_id: str, body: dict):
+    """A fresh AI title for the storyboard as it stands on the user's screen."""
+    from planner import apply_client_edit, suggest_title
+    job = _owned_job(job_id, body.get("session_id"))
+    if job.get("status") not in ("planned", "done", "error") or not job.get("plan"):
+        raise HTTPException(409, "This video can't be retitled right now")
+    try:
+        plan = apply_client_edit(_items_from_body(body), job["plan"], job.get("pool") or [])
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    api_key = _job_secrets.get(job_id) or _get_env_key()
+    if not api_key:
+        raise HTTPException(503, "AI titles need an OpenAI key")
+    params = job.get("params") or {}
+    ideas = list(job.get("title_ideas") or [])
+    current = [str(t) for t in (job.get("title"), body.get("current")) if t]
+    title = await asyncio.to_thread(suggest_title, plan, params.get("storyline", ""),
+                                    params.get("tone"), api_key, ideas + current)
+    if not title:
+        raise HTTPException(502, "The AI couldn't come up with a new title. Try again.")
+    # A finished video keeps its title until it is rendered with the new one.
+    _set(job_id, title_ideas=(ideas + [title])[-30:],
+         **({"title": title} if job.get("status") == "planned" else {}))
+    return {"title": title}
+
+
 @app.post("/api/render/{job_id}")
 async def render_plan(job_id: str, body: dict):
     """Render the (possibly edited) storyboard."""
@@ -1214,7 +1265,7 @@ async def render_plan(job_id: str, body: dict):
         job["events"] = []
     _set(job_id, plan=plan, params=params, status="running", progress=67, error=None,
          message="Rendering…", result_path=None,
-         **({"title": str(title)[:60]} if isinstance(title, str) and title.strip() else {}))
+         **({"title": clip_title(title)} if isinstance(title, str) and clip_title(title) else {}))
     threading.Thread(target=_job_thread, args=(job_id, "render"), daemon=True).start()
     return {"job_id": job_id, "status": "running"}
 

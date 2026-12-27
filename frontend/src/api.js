@@ -265,6 +265,7 @@ export async function startGenerate(params) {
   form.append('storyboard', String(!!params.storyboard))
   form.append('review_pass', String(!!params.reviewPass))
   form.append('aspect', params.aspect || 'auto')
+  form.append('title_text', params.titleText || '')
   form.append('session_id', getSessionId())
 
   const res = await fetch(`${BASE}/generate`, { method: 'POST', body: form })
@@ -371,6 +372,15 @@ export async function revisePlan(jobId, items, instruction) {
     body: JSON.stringify({ session_id: getSessionId(), items: toItems(items), instruction }),
   })
   return jsonOrThrow(res, 'Revision')
+}
+
+export async function suggestTitle(jobId, items, current) {
+  const res = await fetch(`${BASE}/title/${jobId}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ session_id: getSessionId(), items: toItems(items), current }),
+  })
+  return (await jsonOrThrow(res, 'New title')).title
 }
 
 export async function renderPlan(jobId, items, { title, reviewPass } = {}) {

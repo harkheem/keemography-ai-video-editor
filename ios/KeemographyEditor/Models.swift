@@ -26,6 +26,8 @@ struct VideoSettings: Codable, Hashable {
     var storyboard = true
     var keepOriginalAudio = false
     var openingTitle = true
+    var aiTitle = true
+    var title = ""
     var aiReview = false
     var useMobileData = false
 

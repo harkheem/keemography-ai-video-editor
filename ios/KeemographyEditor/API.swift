@@ -60,6 +60,7 @@ struct API {
             "target_duration_sec": s.seconds, "aspect": s.aspect, "storyboard": s.storyboard,
             "review_pass": s.aiReview, "mix_original_audio": s.keepOriginalAudio,
             "show_opening_card": s.openingTitle, "upload_ids": clips,
+            "title_text": s.openingTitle && !s.aiTitle ? s.title : "",
         ]
         if let music { body["music_upload_id"] = music }
         struct Reply: Decodable { let job_id: String }

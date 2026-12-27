@@ -312,6 +312,71 @@ def revise_plan(
     return assign_ids(final), notes
 
 
+TITLE_MAX = 60
+
+
+def clip_title(text) -> str:
+    """A title the user typed: one line, cut between words if it's too long."""
+    t = " ".join(str(text or "").split())
+    if len(t) > TITLE_MAX:
+        t = t[:TITLE_MAX + 1].rsplit(" ", 1)[0][:TITLE_MAX]
+    return t
+
+
+def _tidy_ai_title(text) -> str:
+    """Models add quotes, dashes and full stops however they are asked not to."""
+    t = re.sub(r"[\u2013\u2014]", " ", str(text or ""))
+    return clip_title(t).strip(" \"'\u201c\u201d\u2018\u2019.,:;-")
+
+
+def suggest_title(plan: List[Dict], story: str, tone: Optional[str], api_key: Optional[str],
+                  avoid: Optional[List[str]] = None) -> Optional[str]:
+    """An opening title drawn from the user's prompt and what the analysis found
+    in the clips that made the edit. *avoid* lists titles already offered.
+    Returns None if the model is unavailable or has nothing new."""
+    if not api_key:
+        return None
+    from llm import chat_json
+
+    used = [t for t in map(clip_title, avoid or []) if t]
+    payload = {
+        "task": "Write the opening title for this finished video edit.",
+        "users_prompt": (story or "")[:1500],
+        "tone": tone or "cinematic",
+        "clips_in_order": [{
+            "part": e.get("arc_slot") or e.get("narrative_role"),
+            "emotion": e.get("emotion"),
+            "shows": (e.get("description") or "")[:200],
+            "said": (e.get("transcript") or "")[:160],
+        } for e in plan[:40]],
+        "already_offered": used[-20:],
+        "rules": [
+            "Base every title on both the user's prompt and what the clips actually show or say.",
+            "If the prompt says what the title should be, use that.",
+            "2 to 5 words. Specific to this video, not a line that would fit any video.",
+            "Never invent a name, place, date or event that is not in the prompt or the clips.",
+            "Title Case. No quotes, emoji, hashtags, dashes or closing punctuation.",
+            "Give 4 clearly different titles, best first, none the same as or close to already_offered.",
+        ],
+        "format": {"titles": ["string"]},
+    }
+    try:
+        parsed = chat_json(
+            [{"role": "system", "content": "You title short films. Output strict JSON only."},
+             {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
+            api_key=api_key, purpose="arc", max_tokens=200, temperature=0.9 if used else 0.5,
+        )
+    except Exception as e:
+        print(f"⚠️ [TITLE] Could not get a title from the AI: {e!r}")
+        return None
+    titles = parsed.get("titles")
+    seen = {t.lower() for t in used}
+    for t in map(_tidy_ai_title, titles if isinstance(titles, list) else []):
+        if t and t.lower() not in seen:
+            return t
+    return None
+
+
 _CRITIQUE_SCHEMA = {
     "type": "object",
     "properties": {

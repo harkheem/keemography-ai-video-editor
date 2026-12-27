@@ -30,7 +30,12 @@ struct NewVideoView: View {
     private var clipCount: Int { picked.count + files.count }
     private var story: String { settings.story.trimmingCharacters(in: .whitespacesAndNewlines) }
 
-    private var canStart: Bool { clipCount > 0 && !story.isEmpty && work == nil && !tooBig }
+    private var needsTitle: Bool {
+        settings.openingTitle && !settings.aiTitle
+            && settings.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var canStart: Bool { clipCount > 0 && !story.isEmpty && !needsTitle && work == nil && !tooBig }
 
     private var startTitle: String {
         switch clipCount {
@@ -108,7 +113,32 @@ struct NewVideoView: View {
                     }
                     .padding(.vertical, 4)
 
+                }
+                .listRowBackground(Theme.card)
+
+                Section {
                     Toggle("Opening title", isOn: $settings.openingTitle)
+                    if settings.openingTitle {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("Do you want AI to come up with a title for this video?")
+                            Picker("Who writes the title", selection: $settings.aiTitle) {
+                                Text("Yes").tag(true)
+                                Text("No, I'll write it").tag(false)
+                            }
+                            .pickerStyle(.segmented)
+                        }
+                        .padding(.vertical, 4)
+                        if !settings.aiTitle {
+                            TextField("Your title", text: $settings.title)
+                                .onChange(of: settings.title) { _, new in
+                                    if new.count > 60 { settings.title = String(new.prefix(60)) }
+                                }
+                        }
+                    }
+                } header: { Text("Title") } footer: {
+                    if settings.openingTitle && settings.aiTitle {
+                        Text("Based on your story and what's in your clips. You can edit it or get a new one later.")
+                    }
                 }
                 .listRowBackground(Theme.card)
 
@@ -156,8 +186,9 @@ struct NewVideoView: View {
             }
             .safeAreaInset(edge: .bottom) {
                 BottomBar {
-                    if clipCount == 0 || story.isEmpty {
-                        Text(clipCount == 0 ? "Pick some clips to start" : "Add a story to start")
+                    if clipCount == 0 || story.isEmpty || needsTitle {
+                        Text(clipCount == 0 ? "Pick some clips to start"
+                             : story.isEmpty ? "Add a story to start" : "Type a title, or let AI write it")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                     Button(action: start) {
