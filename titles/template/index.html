@@ -1,0 +1,40 @@
+<!doctype html>
+<!-- Opening title. title_card.py fills the {{...}} values, then HyperFrames
+     renders it to a transparent video that is laid over the edit. -->
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width={{WIDTH}}, height={{HEIGHT}}" />
+    <title>Opening title</title>
+    <style>
+      * { box-sizing: border-box; margin: 0; padding: 0; }
+      html, body { width: {{WIDTH}}px; height: {{HEIGHT}}px; overflow: hidden; background: transparent; }
+      #root { position: relative; width: {{WIDTH}}px; height: {{HEIGHT}}px; overflow: hidden; }
+      #title {
+        position: absolute; inset: 0; padding: 0 10%;
+        display: flex; align-items: center; justify-content: center;
+        animation: leave 0.45s ease-in {{LEAVE}}s both;
+      }
+      h1 {
+        max-width: 100%; text-align: center; text-wrap: balance;
+        font-family: "Montserrat", sans-serif; font-weight: 700;
+        font-size: {{FONT_SIZE}}px; line-height: 1.16; letter-spacing: 0.04em;
+        color: #fff; text-shadow: 0 0.02em 0.16em rgba(0, 0, 0, 0.6);
+      }
+      .word {
+        display: inline-block;
+        animation: arrive 0.6s cubic-bezier(0.16, 1, 0.3, 1) both;
+      }
+      @keyframes arrive { from { opacity: 0; transform: translateY(0.45em); } to { opacity: 1; transform: none; } }
+      @keyframes leave { from { opacity: 1; } to { opacity: 0; } }
+    </style>
+  </head>
+  <body>
+    <div id="root" data-composition-id="main" data-start="0" data-duration="{{DURATION}}"
+         data-width="{{WIDTH}}" data-height="{{HEIGHT}}" data-fps="{{FPS}}">
+      <div id="title" class="clip" data-start="0" data-duration="{{DURATION}}" data-track-index="0">
+        <h1>{{WORDS}}</h1>
+      </div>
+    </div>
+  </body>
+</html>

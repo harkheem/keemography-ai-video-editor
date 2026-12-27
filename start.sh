@@ -30,6 +30,13 @@ if [ ! -d "frontend/node_modules" ]; then
 fi
 
 NPM=$(command -v npm 2>/dev/null || echo "/opt/homebrew/bin/npm")
+
+# ── Install the animated opening title (HyperFrames) if missing ──────────────
+# Optional: without it, edits get a plain title instead.
+if [ ! -d "titles/node_modules/hyperframes" ]; then
+  echo "Installing the title renderer..."
+  (cd titles && "$NPM" ci) || echo "Title renderer not installed; using plain titles."
+fi
 echo ""
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 echo "  Starting Keemography"

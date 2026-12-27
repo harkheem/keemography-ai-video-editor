@@ -1,0 +1,7 @@
+{
+  "name": "keemography-titles",
+  "private": true,
+  "description": "Opening title renderer, used by title_card.py",
+  "engines": { "node": ">=22.19.0" },
+  "dependencies": { "hyperframes": "0.10.78" }
+}

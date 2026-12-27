@@ -40,6 +40,7 @@ from render_4k import (  # noqa: F401  (re-exported; tests import these from edi
     _is_4k,
     _probe_resolution,
 )
+from title_card import render_title
 from transition import apply_transition, list_available_transitions, pick_transitions
 
 _MODULE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -308,7 +309,6 @@ def generate_video(
         AudioFileClip,
         CompositeAudioClip,
         CompositeVideoClip,
-        TextClip,
         VideoFileClip,
         concatenate_audioclips,
         concatenate_videoclips,
@@ -767,20 +767,27 @@ def generate_video(
         final = apply_subclip(final, 0.0, desired_total)
 
     # ── Opening title card ───────────────────────────────────────────────────
+    # The same overlay is used here and in the 4K replay below, so it is drawn
+    # at twice the size when a 4K version will be made from it.
+    title_path, title_clip = None, None
     if show_opening_card:
-        card_text = (title_text or "").strip() or DEFAULT_TITLE
-        try:
+        fw, fh = int(final.size[0]), int(final.size[1])
+        k = 2 if has_4k else 1
+        title_path = render_title((title_text or "").strip() or DEFAULT_TITLE, fw * k, fh * k,
+                                  min(_fps, 24) if draft else _fps, float(final.duration or 0),
+                                  animated=not draft)
+        if title_path:
+            temp_files.append(title_path)
             try:
-                tc = TextClip(text=card_text, font_size=70 if len(card_text) <= 22 else 52,
-                              color="white", font="Arial-Bold")
-                tc = tc.with_duration(3).with_position("center")
-            except (TypeError, AttributeError):
-                tc = TextClip(card_text, fontsize=70, color="white",
-                              font="Arial-Bold").set_duration(3).set_position("center")
-            tc = apply_fadeout(apply_fadein(tc, 0.5), 0.5)
-            final = apply_without_mask(CompositeVideoClip([final, tc]))
-        except Exception as e:
-            print(f"ℹ️ Skipping title card (likely missing ImageMagick/font): {e!r}")
+                title_clip = VideoFileClip(title_path, has_mask=True, audio=False)
+                layer = title_clip if k == 1 else (
+                    title_clip.resized((fw, fh)) if hasattr(title_clip, "resized")
+                    else title_clip.resize((fw, fh)))
+                total = float(final.duration)
+                final = apply_without_mask(CompositeVideoClip([final, layer], size=(fw, fh)))
+                final = apply_end(final, total)
+            except Exception as e:
+                print(f"⚠️ [TITLE] Could not place the title: {e!r}")
 
     # ── Dialogue track with J/L-cuts ─────────────────────────────────────────
     music_path = None
@@ -856,14 +863,19 @@ def generate_video(
                 c.close()
             except Exception:
                 pass
+        if title_clip:
+            try:
+                title_clip.close()
+            except Exception:
+                pass
         if bg_music_clip:
             try:
                 bg_music_clip.close()
             except Exception:
                 pass
         for f in temp_files:
-            if f in proxy_to_orig and has_4k:
-                continue  # proxies are still needed by the 4K replay below
+            if has_4k and (f in proxy_to_orig or f == title_path):
+                continue  # still needed by the 4K replay below
             try:
                 os.remove(f)
             except Exception:
@@ -881,14 +893,14 @@ def generate_video(
             out_path = _ffmpeg_4k_render(
                 expanded_entries=expanded, trim_log=trim_log, transition_log=transition_log,
                 proxy_to_orig=proxy_to_orig, proxy_output_path=temp_out.name, target_fps=_fps,
-                canvas_size=canvas, focus_by_index=focus_idx,
+                canvas_size=canvas, focus_by_index=focus_idx, title_path=title_path,
             )
             os.remove(temp_out.name)
         except Exception as e:
             print(f"⚠️ [4K] re-render failed, serving the 1080p render: {e!r}")
             out_path = temp_out.name
         finally:
-            for px in proxy_to_orig:
+            for px in [*proxy_to_orig, *([title_path] if title_path else [])]:
                 try:
                     os.remove(px)
                 except Exception:

@@ -22,6 +22,7 @@ tmp*.mov
 
 # ── Node artifacts (re-installed inside the image) ───────────────────────────
 frontend/node_modules/
+titles/node_modules/
 frontend/dist/
 
 # ── Streamlit / legacy ────────────────────────────────────────────────────────

@@ -86,6 +86,7 @@ def _ffmpeg_4k_render(
     target_fps: int,
     canvas_size: Optional[Tuple[int, int]] = None,   # proxy canvas (w, h) — sets output aspect
     focus_by_index: Optional[Dict[int, Tuple[float, float]]] = None,  # face-guided crop centres
+    title_path: Optional[str] = None,   # transparent opening title, laid over the start
 ) -> str:
     """
     Re-render the final edit at the original 4K resolution using ffmpeg.
@@ -94,7 +95,8 @@ def _ffmpeg_4k_render(
        (recorded in trim_log), but applied to the ORIGINAL 4K source file.
     2. All segments are scaled to a uniform resolution (that of the first 4K clip).
     3. xfade / concat transitions matching the proxy edit are applied.
-    4. The audio track from the proxy output (perfectly mixed by MoviePy) is muxed
+    4. The opening title, if any, is laid over the result.
+    5. The audio track from the proxy output (perfectly mixed by MoviePy) is muxed
        in — so music, original-audio blending, etc. are all preserved.
 
     Falls back: caller catches RuntimeError and serves the proxy output instead.
@@ -175,10 +177,8 @@ def _ffmpeg_4k_render(
 
     fc = ";".join(filter_parts)
 
-    if n == 1:
-        fc += ";[v0]copy[vout]"
-    else:
-        prev_label = "v0"
+    prev_label = "v0"
+    if n > 1:
         cum_dur = clip_durs[0]
         for i in range(1, n):
             tlog = transition_log[i - 1] if i - 1 < len(transition_log) else {}
@@ -201,6 +201,11 @@ def _ffmpeg_4k_render(
                 fc += f";[{prev_label}][v{i}]concat=n=2:v=1:a=0[{out_label}]"
                 cum_dur += clip_durs[i]
             prev_label = out_label
+    if title_path:
+        cmd += ["-i", title_path]
+        fc += (f";[{n}:v]scale={out_w}:{out_h}:flags=lanczos,fps={target_fps},settb=1/{target_fps}[title]"
+               f";[{prev_label}][title]overlay=0:0:eof_action=pass,format=yuv420p[vout]")
+    else:
         fc += f";[{prev_label}]copy[vout]"
 
     cmd += ["-filter_complex", fc, "-map", "[vout]"]

@@ -36,6 +36,7 @@ clips ──► transcribe (Whisper word timestamps, or Gemini)          ┐
 │  transition.py     effects + deterministic picker (cuts by default)
 │  speech.py         word-safe cut points, J/L-cut planning
 │  music.py          beats, downbeats, energy, drops, trim window
+│  title_card.py     opening title overlay (HyperFrames, plain fallback)
 │  render_4k.py      4K proxy workflow + native-res ffmpeg replay
 │  gemini_client.py  google-genai with JSON-schema output
 │  llm.py            OpenAI JSON calls, model selection by env
@@ -58,7 +59,7 @@ The FastAPI server also serves the built React frontend, so one container runs e
 - **J-cuts and L-cuts** — at hard cuts between dialogue clips, the incoming line can pre-lap under the outgoing shot, or the outgoing phrase can finish under the new shot.
 - **Hard cuts by default** — dissolves only for emotional resolution in softer tones, punch-ins only in energetic/epic edits, capped at 30% of cuts, never random.
 - **Reframing** — output Auto, 16:9, 9:16, 1:1 or 4:5. Crops centre on detected faces rather than the frame centre, including in the native-4K replay.
-- **Story title card** — the opening card uses a short AI-written title (editable in the storyboard).
+- **Story title card** — the opening card uses a short AI-written title (editable in the storyboard), animated with HyperFrames and included in 1080p and 4K output. Drafts, and machines without HyperFrames, get a plain title.
 - **Learns from you** — storyboard edits and 👍/👎 ratings are logged as preference data; after enough samples a logistic model adds a bounded bonus to clip ranking.
 - **Fast regenerate** — transcripts, vision analysis and local probes are cached by file content, so Regenerate, a new story or a new tone skip the expensive calls.
 - **Duration-exact** — knapsack selection, exact waterfill allocation and residual correction land within a fraction of a second of the target (footage permitting).
@@ -67,7 +68,7 @@ The FastAPI server also serves the built React frontend, so one container runs e
 
 ## Requirements
 
-- Python 3.11+, Node.js 18+, FFmpeg on `PATH`
+- Python 3.11+, Node.js 18+ (22.19+ for animated titles), FFmpeg on `PATH`
 - `GOOGLE_API_KEY` (Gemini video analysis, draft review) and `OPENAI_API_KEY` (Whisper, embeddings, story/arc passes)
 
 ```bash
@@ -82,6 +83,7 @@ source .venv/bin/activate
 pip install -r requirements.txt
 uvicorn backend.main:app --reload --port 8000
 
+cd titles && npm ci && cd ..               # animated opening titles
 cd frontend && npm install && npm run dev   # http://localhost:5173, proxies /api → :8000
 ```
 
